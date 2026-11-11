@@ -77,3 +77,27 @@ plan 阶段由插件直接注入粗档位，不用调工具；执行中模型可
 调用时间；它的目标是先阻止 usage 事件错位污染整个 session，而不是提供最终的
 精确模型 stream 时长。后续再接入带 messageID 的 assistant 完成事件，替换
 `bounded` 结算。
+
+### 运行观察与后续计划
+
+第一版修复已提交，先运行一段时间收集 V2 数据，再根据实际指标决定第二版的
+实现细节。观察命令：
+
+```sh
+cd query
+./query stats
+./query steps
+```
+
+重点观察：
+
+- `usable` 是否持续增加，代表 V2 的 `exact/bounded` 样本正在积累；
+- `suspect` 是否保持接近 0，确认不再发生 session 级级联错位；
+- `streaming` 是否持续积累；
+- `incomplete` 是否只回收真正超时的 step；
+- `legacy` 只代表历史 V1 数据，不参与新版统计。
+
+第二版计划：接入带 `messageID` 的 assistant message 完成事件，以真实的
+assistant 完成时间结算 `total_ms`，并从对应 message 读取最终 token 数据，逐步
+替换当前的 `bounded` 结算。第二版开始前不回写历史 `legacy` 数据，避免把旧的
+错位样本伪装成精确数据。
