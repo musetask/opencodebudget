@@ -62,6 +62,18 @@
 
 plan 阶段由插件直接注入粗档位，不用调工具；执行中模型可按需调工具查细节；超过档位上限，触发重估。
 
-## 状态
+## 当前状态
 
-概念设计阶段，尚未写代码。
+记录层 V1 已可运行：插件已接入 OpenCode，数据写入本地 SQLite，查询层提供
+`steps`、`tools`、`stats` 三个只读命令。
+
+第一版止损策略：`session.usage.updated` 是 session 级累计快照，不再被当作一次
+请求完成事件，也不再直接消费 step FIFO 队列。step 在同类请求的 context 边界或
+`session.idle` 时以 `bounded` 质量结算；超过 5 分钟未结束的行标记为
+`incomplete/timeout`。新采集行使用 `capture_version=2`，查询默认只统计
+`exact/bounded`，历史 V1 行保留为 `legacy`，不与新数据混算。
+
+这版的 `total_ms` 是从本次 context 开始到边界事件的有界时长，可能包含工具
+调用时间；它的目标是先阻止 usage 事件错位污染整个 session，而不是提供最终的
+精确模型 stream 时长。后续再接入带 messageID 的 assistant 完成事件，替换
+`bounded` 结算。

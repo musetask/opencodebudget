@@ -36,6 +36,16 @@ describe("db", () => {
       cache_write: 5,
       status: "completed",
     });
+    db.insertUsageSnapshot({
+      session_id: "ses_test",
+      created: Date.now(),
+      input_tokens: 100,
+      output_tokens: 200,
+      reasoning_tokens: 50,
+      cache_read: 10,
+      cache_write: 5,
+    });
+    db.markStepIncomplete(id, "test");
     db.insertTool({
       ts: Date.now(),
       session_id: "ses_test",
