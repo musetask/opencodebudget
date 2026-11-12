@@ -26,9 +26,15 @@ export interface StepRow {
   capture_version?: number;
   quality?: string;
   completion_source?: string | null;
+  collector_run_id?: string | null;
+  token_quality?: string;
+  step_interval_ms?: number | null;
+  model_ms?: number | null;
 }
 
 export interface UsageSnapshotRow {
+  event_id?: string | null;
+  collector_run_id?: string | null;
   session_id: string;
   created: number;
   input_tokens: number | null;
@@ -102,6 +108,15 @@ CREATE TABLE IF NOT EXISTS usage_snapshots (
   cache_write INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_usage_snapshots_session ON usage_snapshots(session_id, created);
+CREATE TABLE IF NOT EXISTS collector_runs (
+  run_id TEXT PRIMARY KEY,
+  machine TEXT NOT NULL,
+  started_at INTEGER NOT NULL,
+  heartbeat_at INTEGER NOT NULL,
+  stopped_at INTEGER,
+  duplicate_events INTEGER NOT NULL DEFAULT 0,
+  out_of_order_events INTEGER NOT NULL DEFAULT 0
+);
 `;
 
 /** 全局库路径：env > option > XDG_DATA_HOME > ~/.local/share。 */
@@ -125,15 +140,23 @@ export type BudgetDb = {
       | "reasoning_tokens"
       | "cache_read"
       | "cache_write"
-       | "status"
+      | "status"
     > & {
       quality?: string;
       completion_source?: string | null;
+      token_quality?: string;
+      step_interval_ms?: number | null;
+      model_ms?: number | null;
     },
   ): void;
   markStepIncomplete(id: number, source: string): void;
   insertTool(row: ToolRow): void;
-  insertUsageSnapshot(row: UsageSnapshotRow): void;
+  insertUsageSnapshot(row: UsageSnapshotRow): "accepted" | "duplicate" | "out_of_order";
+  startCollector(runId: string, machine: string, now: number): void;
+  heartbeatCollector(runId: string, now: number): boolean;
+  stopCollector(runId: string, now: number): void;
+  reapCollectors(machine: string, now: number, leaseMs: number): void;
+  getTokenQuality(sessionID: string, start: number, end: number): "missing" | "ambiguous";
   close(): void;
 };
 
@@ -142,44 +165,56 @@ export function openDb(dbPath: string): BudgetDb {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   }
   const db = new DatabaseSync(dbPath);
+  db.exec("PRAGMA busy_timeout = 1000;");
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec(SCHEMA);
-  // 老库迁移：已存在的 steps 表补 reasoning_tokens 列（已存在则忽略）。
-  try {
-    db.exec("ALTER TABLE steps ADD COLUMN reasoning_tokens INTEGER;");
-  } catch {
-    // 列已存在，忽略
-  }
-  for (const migration of [
-    "ALTER TABLE steps ADD COLUMN capture_version INTEGER NOT NULL DEFAULT 1",
-    "ALTER TABLE steps ADD COLUMN quality TEXT NOT NULL DEFAULT 'legacy'",
-    "ALTER TABLE steps ADD COLUMN completion_source TEXT",
-  ]) {
-    try {
-      db.exec(migration);
-    } catch {
-      // 列已存在，忽略
+  // 先检查列，真正的迁移失败必须抛出，不能当作“列已存在”吞掉。
+  for (const [table, columns] of Object.entries({
+    steps: {
+      reasoning_tokens: "INTEGER",
+      capture_version: "INTEGER NOT NULL DEFAULT 1",
+      quality: "TEXT NOT NULL DEFAULT 'legacy'",
+      completion_source: "TEXT",
+      collector_run_id: "TEXT",
+      token_quality: "TEXT NOT NULL DEFAULT 'legacy'",
+      step_interval_ms: "INTEGER",
+      model_ms: "INTEGER",
+    },
+    usage_snapshots: { event_id: "TEXT", collector_run_id: "TEXT" },
+  })) {
+    const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(r => r.name));
+    for (const [column, definition] of Object.entries(columns)) {
+      if (!existing.has(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
     }
   }
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_event ON usage_snapshots(event_id);
+    CREATE INDEX IF NOT EXISTS idx_steps_collector ON steps(collector_run_id, status);`);
 
   const insertStepStmt = db.prepare(`
     INSERT INTO steps (ts, session_id, agent, provider, model, kind, ttft_ms, total_ms,
       input_tokens, output_tokens, reasoning_tokens, cache_read, cache_write, context_chars, max_tokens,
-      machine, project, status, capture_version, quality, completion_source)
+      machine, project, status, capture_version, quality, completion_source, collector_run_id, token_quality,
+      step_interval_ms, model_ms)
     VALUES (@ts, @session_id, @agent, @provider, @model, @kind, @ttft_ms, @total_ms,
       @input_tokens, @output_tokens, @reasoning_tokens, @cache_read, @cache_write, @context_chars, @max_tokens,
-      @machine, @project, @status, @capture_version, @quality, @completion_source)
+      @machine, @project, @status, @capture_version, @quality, @completion_source, @collector_run_id, @token_quality,
+      @step_interval_ms, @model_ms)
   `);
   const updateStepStmt = db.prepare(`
     UPDATE steps SET total_ms = @total_ms, input_tokens = @input_tokens,
       output_tokens = @output_tokens, reasoning_tokens = @reasoning_tokens,
       cache_read = @cache_read,
       cache_write = @cache_write, status = @status, quality = @quality,
-      completion_source = @completion_source WHERE id = @id
+      completion_source = @completion_source, token_quality = @token_quality,
+      step_interval_ms = @step_interval_ms, model_ms = @model_ms
+    WHERE id = @id AND status = 'streaming'
+      AND (collector_run_id IS NULL OR collector_run_id IN (
+        SELECT run_id FROM collector_runs WHERE stopped_at IS NULL
+      ))
   `);
   const incompleteStepStmt = db.prepare(`
     UPDATE steps SET status = 'incomplete', quality = 'incomplete',
-      completion_source = @completion_source WHERE id = @id
+      completion_source = @completion_source WHERE id = @id AND status = 'streaming'
   `);
   const insertToolStmt = db.prepare(`
     INSERT INTO tool_calls (ts, session_id, agent, tool, call_id, duration_ms, status,
@@ -189,12 +224,29 @@ export function openDb(dbPath: string): BudgetDb {
   `);
   const insertUsageSnapshotStmt = db.prepare(`
     INSERT INTO usage_snapshots
-      (session_id, created, input_tokens, output_tokens, reasoning_tokens, cache_read, cache_write)
-    VALUES (@session_id, @created, @input_tokens, @output_tokens, @reasoning_tokens, @cache_read, @cache_write)
+      (session_id, created, input_tokens, output_tokens, reasoning_tokens, cache_read, cache_write, event_id, collector_run_id)
+    VALUES (@session_id, @created, @input_tokens, @output_tokens, @reasoning_tokens, @cache_read, @cache_write, @event_id, @collector_run_id)
+    ON CONFLICT(event_id) DO NOTHING
   `);
+  const transaction = <T>(fn: () => T): T => {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      db.exec("COMMIT");
+      return result;
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+  };
 
   return {
     insertStep(row: StepRow): number {
+      if (row.collector_run_id && !db.prepare(
+        "SELECT 1 FROM collector_runs WHERE run_id=? AND stopped_at IS NULL",
+      ).get(row.collector_run_id)) {
+        throw new Error("collector is stopped");
+      }
       const params: Record<string, SQLInputValue> = {
         ts: row.ts,
         session_id: row.session_id,
@@ -217,6 +269,10 @@ export function openDb(dbPath: string): BudgetDb {
         capture_version: row.capture_version ?? 1,
         quality: row.quality ?? "legacy",
         completion_source: row.completion_source ?? null,
+        collector_run_id: row.collector_run_id ?? null,
+        token_quality: row.token_quality ?? "legacy",
+        step_interval_ms: row.step_interval_ms ?? null,
+        model_ms: row.model_ms ?? null,
       };
       const r = insertStepStmt.run(params);
       return Number(r.lastInsertRowid);
@@ -232,6 +288,9 @@ export function openDb(dbPath: string): BudgetDb {
         status: patch.status,
         quality: patch.quality ?? "bounded",
         completion_source: patch.completion_source ?? null,
+        token_quality: patch.token_quality ?? "legacy",
+        step_interval_ms: patch.step_interval_ms ?? null,
+        model_ms: patch.model_ms ?? null,
         id,
       });
     },
@@ -252,16 +311,56 @@ export function openDb(dbPath: string): BudgetDb {
         machine: row.machine,
       });
     },
-    insertUsageSnapshot(row): void {
-      insertUsageSnapshotStmt.run({
-        session_id: row.session_id,
-        created: row.created,
-        input_tokens: row.input_tokens,
-        output_tokens: row.output_tokens,
-        reasoning_tokens: row.reasoning_tokens,
-        cache_read: row.cache_read,
-        cache_write: row.cache_write,
+    insertUsageSnapshot(row) {
+      return transaction(() => {
+        const latest = db.prepare("SELECT MAX(created) created FROM usage_snapshots WHERE session_id = ?").get(row.session_id);
+        const inserted = insertUsageSnapshotStmt.run({
+          session_id: row.session_id,
+          created: row.created,
+          input_tokens: row.input_tokens,
+          output_tokens: row.output_tokens,
+          reasoning_tokens: row.reasoning_tokens,
+          cache_read: row.cache_read,
+          cache_write: row.cache_write,
+          event_id: row.event_id ?? null,
+          collector_run_id: row.collector_run_id ?? null,
+        });
+        const result = inserted.changes === 0 ? "duplicate"
+          : typeof latest?.created === "number" && row.created <= latest.created ? "out_of_order" : "accepted";
+        if (row.collector_run_id && result !== "accepted") {
+          const column = result === "duplicate" ? "duplicate_events" : "out_of_order_events";
+          db.prepare(`UPDATE collector_runs SET ${column} = ${column} + 1 WHERE run_id = ?`).run(row.collector_run_id);
+        }
+        return result;
       });
+    },
+    startCollector(runId, machine, now) {
+      db.prepare("INSERT INTO collector_runs(run_id,machine,started_at,heartbeat_at) VALUES (?,?,?,?)").run(runId,machine,now,now);
+    },
+    heartbeatCollector(runId, now) {
+      return db.prepare("UPDATE collector_runs SET heartbeat_at = ? WHERE run_id = ? AND stopped_at IS NULL").run(now,runId).changes > 0;
+    },
+    stopCollector(runId, now) {
+      transaction(() => {
+        db.prepare("UPDATE collector_runs SET stopped_at = ? WHERE run_id = ? AND stopped_at IS NULL").run(now,runId);
+        db.prepare(`UPDATE steps SET status='incomplete', quality='incomplete', completion_source='collector_stopped'
+          WHERE collector_run_id=? AND status='streaming'`).run(runId);
+      });
+    },
+    reapCollectors(machine, now, leaseMs) {
+      transaction(() => {
+        db.prepare("UPDATE collector_runs SET stopped_at=? WHERE machine=? AND stopped_at IS NULL AND heartbeat_at<?").run(now,machine,now-leaseMs);
+        db.prepare(`UPDATE steps SET status='incomplete',quality='incomplete',completion_source='collector_stopped'
+          WHERE status='streaming' AND collector_run_id IN (SELECT run_id FROM collector_runs WHERE machine=? AND stopped_at IS NOT NULL)`).run(machine);
+        // 旧 V2 无实例身份，只回收本机、超过租约的悬挂行；V1 历史保持原样。
+        db.prepare(`UPDATE steps SET status='incomplete',quality='incomplete',completion_source='collector_untracked'
+          WHERE machine=? AND capture_version>=2 AND collector_run_id IS NULL AND status='streaming' AND ts<?`).run(machine,now-leaseMs);
+      });
+    },
+    getTokenQuality(sessionID, start, end) {
+      const found = db.prepare(`SELECT 1 FROM usage_snapshots WHERE session_id=? AND created>=? AND created<=?
+        AND (input_tokens IS NOT NULL OR output_tokens IS NOT NULL OR reasoning_tokens IS NOT NULL OR cache_read IS NOT NULL OR cache_write IS NOT NULL) LIMIT 1`).get(sessionID,start,end);
+      return found ? "ambiguous" : "missing";
     },
     close(): void {
       db.close();

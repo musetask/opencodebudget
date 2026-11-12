@@ -69,8 +69,8 @@ plan 阶段由插件直接注入粗档位，不用调工具；执行中模型可
 
 第一版止损策略：`session.usage.updated` 是 session 级累计快照，不再被当作一次
 请求完成事件，也不再直接消费 step FIFO 队列。step 在同类请求的 context 边界或
-`session.idle` 时以 `bounded` 质量结算；超过 5 分钟未结束的行标记为
-`incomplete/timeout`。新采集行使用 `capture_version=2`，查询默认只统计
+`session.idle` 时以 `bounded` 质量结算。第一版曾按五分钟未活动标记
+`incomplete/timeout`，现已改为下述采集实例心跳回收。查询默认只统计
 `exact/bounded`，历史 V1 行保留为 `legacy`，不与新数据混算。
 
 这版的 `total_ms` 是从本次 context 开始到边界事件的有界时长，可能包含工具
@@ -94,10 +94,71 @@ cd query
 - `usable` 是否持续增加，代表 V2 的 `exact/bounded` 样本正在积累；
 - `suspect` 是否保持接近 0，确认不再发生 session 级级联错位；
 - `streaming` 是否持续积累；
-- `incomplete` 是否只回收真正超时的 step；
+- `incomplete` 的来源是否为停止或失联的采集实例；旧记录可能仍为 `timeout`；
 - `legacy` 只代表历史 V1 数据，不参与新版统计。
 
 第二版计划：接入带 `messageID` 的 assistant message 完成事件，以真实的
 assistant 完成时间结算 `total_ms`，并从对应 message 读取最终 token 数据，逐步
 替换当前的 `bounded` 结算。第二版开始前不回写历史 `legacy` 数据，避免把旧的
 错位样本伪装成精确数据。
+
+### 采集实例与 token 质量改进
+
+新记录使用 `capture_version=3`。这只是采集格式升级，精确 message 结算仍待实现，
+耗时继续使用 `bounded` 口径。
+
+- 每次插件启动分配独立 `collector_run_id`，在 `collector_runs` 中记录启动时间、
+  每分钟心跳和停止时间。正常清理或事件订阅结束时，将该实例留下的 `streaming`
+  行标记为 `incomplete/collector_stopped`。
+- 本机采集实例心跳超过五分钟未更新，由下一次启动或每分钟巡检回收。仍在正常
+  心跳的实例即使某个 step 超过五分钟，也不会仅凭 step 年龄被误判为超时。
+  若所有采集实例都已停止，回收要等下一次启动才发生。
+- 无实例身份的旧 V2 悬挂行，只回收本机、超过五分钟的记录，来源记为
+  `collector_untracked`；旧 V1 行和已完成记录保持原样。旧版本采集器若仍并行
+  运行，无法区分其无实例身份的慢请求，切换时应确保旧版本已卸载。
+- usage 快照保存事件 ID，通过唯一索引在多个实例间去重。不同 ID 的旧时间戳
+  或相同时间戳事件仍保存为原始快照，但不推进最新时间。无 ID 的事件不猜测去重。
+  `collector_runs.duplicate_events` 与 `out_of_order_events` 分别记录重复、乱序次数；
+  时间相同但 ID 不同的事件计入乱序，不能仅凭时间相同断定重复。
+
+`token_quality` 与耗时的 `quality` 独立：
+
+| token_quality | 含义 | 单步 token 列 |
+| --- | --- | --- |
+| `legacy` | 旧 V1/V2，未证明单步归属 | 保留历史原值，查询不计入 |
+| `missing` | 结算时没有本 step 时间窗口内的有效快照 | `NULL` |
+| `ambiguous` | 窗口内有会话快照，但无法证明单步归属 | `NULL` |
+| `message` | 预留：对应 message 的最终用量 | 单步值 |
+| `snapshot_delta` | 预留：可证明归属的快照差值 | 单步值 |
+
+当前采集器只生成 `missing/ambiguous`，不会把会话累计 token 写进单步列。
+`steps --tokens` 只统计 `message/snapshot_delta` 的原始单步值，并显示有效样本数，
+不再对旧数据或跨缺失步骤的累计值做差分。延迟到结算后的快照保留在快照表中，
+不会追溯修改该 step。后续精确 message 结算完成后，才会开始积累可信单步 token。
+
+### 耗时口径与分组健康检查
+
+`steps` 分别展示 `step_interval_ms`、`model_ms`、`ttft_ms`，每项带独立样本数：
+
+- `step_interval_ms`：从 context 开始到下一同类 context 或 idle 的间隔，包含工具
+  执行和权限等待。旧 V2/V3 的 `bounded total_ms` 仅作为这个指标的兼容来源。
+- `model_ms`：预留给精确模型响应流耗时，只读取 `quality=exact` 的明确记录；
+  当前采集器没有精确完成信号，因此保持 `NULL`，显示 `n=0 p50=- p90=-`。
+- `ttft_ms`：沿用 `http.request` 到 `http.response` 的现有测量口径。
+
+`total_ms` 暂时保留以兼容旧数据和调用方，新记录同时写入 `step_interval_ms`。
+不使用步骤间隔减 TTFT 估算解码速度，避免把工具等待误算为模型生成时间。
+
+汇总统计之外，可按请求类型或采集实例加请求类型查看健康状态：
+
+```sh
+./query/query stats --group-by kind
+./query/query stats --group-by collector
+./query/query steps --tokens
+```
+
+健康分组报告完成、悬挂、未完成与回收来源，精确模型耗时、有界步骤间隔和可信
+token 的有效样本数与覆盖率，以及最老悬挂记录的年龄。覆盖率分母为该组所有
+step，不把缺失数据当作 0 毫秒或 0 token。无采集实例身份的旧行归入 `untracked`。
+按实例分组还区分心跳活跃、过期、已停止和身份未知的实例，避免仅凭总 `usable`
+或 `suspect=0` 判断采集健康。

@@ -1,4 +1,5 @@
 import { Plugin } from "@opencode/plugin";
+import { randomUUID } from "node:crypto";
 import { openDb, resolveDbPath, type BudgetDb } from "./db.ts";
 import { getMachineFingerprint } from "./fingerprint.ts";
 import { estimateContextChars, safeChars } from "./recorder.ts";
@@ -14,21 +15,11 @@ interface PendingRequest {
   contextChars: number | null;
   maxTokens: number | null;
   rowId: number | null;
-  lastActivity: number;
 }
 
 interface PendingTool {
   t0: number;
   inputChars: number;
-}
-
-interface UsageSnapshot {
-  created: number;
-  input: number | null;
-  output: number | null;
-  reasoning: number | null;
-  cacheRead: number | null;
-  cacheWrite: number | null;
 }
 
 /** 事件提取：只认实测过的 v2 事件形状，其他一律跳过（返回 done=false），绝不抛。 */
@@ -54,7 +45,7 @@ function pickTokens(event: unknown): {
   };
   try {
     const e = event as Record<string, any>;
-    if (typeof e.created === "number") out.created = e.created;
+    if (typeof e.created === "number" && Number.isFinite(e.created)) out.created = e.created;
     if (e.type !== "session.usage.updated") return out;
     const data = e.data as Record<string, any> | undefined;
     if (!data || typeof data.sessionID !== "string") return out;
@@ -93,14 +84,18 @@ export default Plugin.define({
     }
 
     const machine = getMachineFingerprint();
+    const runId = randomUUID();
+    const leaseMs = 5 * 60 * 1000;
+    db.startCollector(runId, machine, Date.now());
+    db.reapCollectors(machine, Date.now(), leaseMs);
     const project: string | null =
       ctx.location.project.canonical ?? ctx.location.directory ?? null;
 
     // usage.updated 没有 request/message ID，只能作为 session 累计快照，不能拿来消费 step 队列。
     // pending 按 session + kind 分开，避免 title/primary 互相错配。
     const pending = new Map<string, PendingRequest>();
-    const latestUsage = new Map<string, UsageSnapshot>();
     const pendingTools = new Map<string, PendingTool>();
+    let active = true;
     const key = (sessionID: string, kind: string) => `${sessionID}:${kind}`;
 
     const finalize = (
@@ -109,26 +104,29 @@ export default Plugin.define({
       source: string,
     ) => {
       if (!db || p.rowId == null) return;
-      const snapshot = latestUsage.get(p.sessionID);
-      // 不把未来事件的累计量倒灌到当前 step；没有快照时 token 保持 NULL。
-      const usage = snapshot && snapshot.created <= at ? snapshot : null;
+      if (at < p.t0) return;
+      // 会话快照无法证明单步归属，即使落在时间窗口内也只标 ambiguous。
+      // 精确 message 数据接入前不把任何累计值写入单步 token 列。
       db.updateStepCompletion(p.rowId, {
+        // total_ms 保留兼容；对外区分步骤间隔和精确模型流耗时。
         total_ms: Math.max(0, at - p.t0),
-        input_tokens: usage?.input ?? null,
-        // usage.updated 是 session 累计快照；不能在这里按单步 maxTokens 截断，
-        // 否则累计值回退，查询层的 delta 会再次失真。
-        output_tokens: usage?.output ?? null,
-        reasoning_tokens: usage?.reasoning ?? null,
-        cache_read: usage?.cacheRead ?? null,
-        cache_write: usage?.cacheWrite ?? null,
+        step_interval_ms: Math.max(0, at - p.t0),
+        model_ms: null,
+        input_tokens: null,
+        output_tokens: null,
+        reasoning_tokens: null,
+        cache_read: null,
+        cache_write: null,
         status: "completed",
         quality: "bounded",
         completion_source: source,
+        token_quality: db.getTokenQuality(p.sessionID, p.t0, at),
       });
       p.rowId = null;
     };
 
     const safe = (fn: () => void) => {
+      if (!active) return;
       try {
         fn();
       } catch (err) {
@@ -158,7 +156,6 @@ export default Plugin.define({
               ? event.options.maxTokens
               : (prev?.maxTokens ?? null),
           rowId: null,
-          lastActivity: now,
         });
       });
     };
@@ -183,11 +180,9 @@ export default Plugin.define({
           contextChars: null,
           maxTokens: null,
           rowId: null,
-          lastActivity: Date.now(),
         };
         p.httpStart = Date.now();
         p.agent = event.agent ?? p.agent;
-        p.lastActivity = Date.now();
         pending.set(k, p);
       });
     });
@@ -220,12 +215,13 @@ export default Plugin.define({
           machine,
           project,
           status: "streaming",
-          capture_version: 2,
+          capture_version: 3,
           quality: "pending",
           completion_source: null,
+          collector_run_id: runId,
+          token_quality: "missing",
         });
         p.rowId = id;
-        p.lastActivity = now;
       });
     });
 
@@ -275,21 +271,9 @@ export default Plugin.define({
             if (!db) return;
             const t = pickTokens(event);
             if (t.sessionID && t.done && t.created != null) {
-              const snapshot: UsageSnapshot = {
-                created: t.created,
-                input: t.input,
-                output: t.output,
-                reasoning: t.reasoning,
-                cacheRead: t.cacheRead,
-                cacheWrite: t.cacheWrite,
-              };
-              latestUsage.set(t.sessionID, snapshot);
-              for (const [k, p] of pending) {
-                if (k.startsWith(`${t.sessionID}:`) && p.rowId != null) {
-                  p.lastActivity = Date.now();
-                }
-              }
               db.insertUsageSnapshot({
+                event_id: typeof (event as any).id === "string" ? (event as any).id : null,
+                collector_run_id: runId,
                 session_id: t.sessionID,
                 created: t.created,
                 input_tokens: t.input,
@@ -322,31 +306,39 @@ export default Plugin.define({
         if ((err as Error)?.name !== "AbortError") {
           console.error("[budget-recorder] event loop ended:", err);
         }
+      } finally {
+        safe(() => db?.stopCollector(runId, Date.now()));
+        active = false;
       }
     })();
 
     const timeout = setInterval(() => {
       safe(() => {
         const now = Date.now();
-        for (const [k, p] of pending) {
-          if (p.rowId != null && now - p.lastActivity > 5 * 60 * 1000) {
-            db?.markStepIncomplete(p.rowId, "timeout");
-            p.rowId = null;
-            pending.delete(k);
-          }
+        // 活跃实例的慢请求不按 step 年龄超时。租约失效后拒绝旧实例继续结算。
+        if (!db?.heartbeatCollector(runId, now)) {
+          pending.clear();
+          active = false;
+          controller.abort();
+          return;
         }
+        db.reapCollectors(machine, now, leaseMs);
       });
     }, 60 * 1000);
+    timeout.unref();
 
     return () => {
+      active = false;
       controller.abort();
       clearInterval(timeout);
       try {
-        db?.close();
-      } catch {
-        // 忽略关闭错误
+        db?.stopCollector(runId, Date.now());
+      } catch (err) {
+        console.error("[budget-recorder] stop collector failed:", err);
+      } finally {
+        try { db?.close(); } catch { /* 忽略关闭错误 */ }
+        db = null;
       }
-      db = null;
     };
   },
 });

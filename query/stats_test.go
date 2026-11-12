@@ -37,28 +37,41 @@ func TestMs(t *testing.T) {
 }
 
 func TestBuildStepsQuery(t *testing.T) {
-	q, args := buildStepsQuery("build", "ladder", "", "primary", "m")
-	if !strings.Contains(q, "status = 'completed'") {
-		t.Fatalf("必须只看 completed 行：%s", q)
-	}
-	if !strings.Contains(q, "agent = ?") || !strings.Contains(q, "provider = ?") {
-		t.Fatalf("过滤条件缺失：%s", q)
+	q, args := buildStepsQuery("build", "ladder", "", "primary", "m", true)
+	for _, frag := range []string{
+		"status = 'completed'",
+		"quality IN ('exact', 'bounded')",
+		"token_quality IN ('message', 'snapshot_delta')",
+		"agent = ?",
+		"provider = ?",
+		"context_chars >= 30000",
+		"latency_ok = 1 OR token_ok = 1",
+	} {
+		if !strings.Contains(q, frag) {
+			t.Fatalf("查询缺少 %q：%s", frag, q)
+		}
 	}
 	if strings.Contains(q, "model = ?") {
 		t.Fatalf("空 model 不应进条件：%s", q)
 	}
-	if !strings.Contains(q, "context_chars >=") {
-		t.Fatalf("m 档条件缺失：%s", q)
+	// token 必须是单步原值，不能再出现会话累计差分。
+	for _, frag := range []string{"prev_in", "prev_out", "input_tokens -", "output_tokens -"} {
+		if strings.Contains(q, frag) {
+			t.Fatalf("残留 token 差分 %q：%s", frag, q)
+		}
 	}
 	if len(args) != 3 {
 		t.Fatalf("args = %v, want 3", args)
 	}
 
-	q2, args2 := buildStepsQuery("", "", "", "", "xx")
-	for _, frag := range []string{"AND agent", "AND provider", "AND model", "AND kind", "AND context_chars"} {
+	q2, args2 := buildStepsQuery("", "", "", "", "xx", false)
+	for _, frag := range []string{"AND agent", "AND provider", "AND model", "AND kind", "AND context_chars", "token_quality"} {
 		if strings.Contains(q2, frag) {
-			t.Fatalf("全空不应有过滤 %q：%s", frag, q2)
+			t.Fatalf("全空/旧库不应有 %q：%s", frag, q2)
 		}
+	}
+	if !strings.Contains(q2, "latency_ok = 1)") {
+		t.Fatalf("旧库仍应只按耗时口径过滤：%s", q2)
 	}
 	if len(args2) != 0 {
 		t.Fatalf("args2 = %v, want 0", args2)
@@ -78,11 +91,17 @@ func TestCtxBucketCond(t *testing.T) {
 
 func newTestDB(t *testing.T) *sql.DB {
 	t.Helper()
+	return newTestDBWith(t, true)
+}
+
+// newTestDBWith 在 withTokenQuality=false 时模拟尚未迁移的旧库。
+func newTestDBWith(t *testing.T, withTokenQuality bool) *sql.DB {
+	t.Helper()
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	_, err = db.Exec(`CREATE TABLE steps (
+	schema := `CREATE TABLE steps (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		ts INTEGER NOT NULL,
 		session_id TEXT NOT NULL,
@@ -104,100 +123,251 @@ func newTestDB(t *testing.T) *sql.DB {
 		status TEXT,
 		capture_version INTEGER NOT NULL DEFAULT 2,
 		quality TEXT NOT NULL DEFAULT 'bounded',
-		completion_source TEXT
-	)`)
-	if err != nil {
+		completion_source TEXT`
+	if withTokenQuality {
+		schema += `,
+		token_quality TEXT NOT NULL DEFAULT 'legacy'`
+	}
+	schema += "\n)"
+	if _, err := db.Exec(schema); err != nil {
 		t.Fatalf("schema: %v", err)
 	}
 	t.Cleanup(func() { db.Close() })
 	return db
 }
 
-// insStep 插一行；total/in/out 传 nil 表示 NULL（模拟没等到 usage 的 streaming 行）。
-func insStep(t *testing.T, db *sql.DB, session, agent string, ts int64, total, in, out *int64, status string) {
+type testStep struct {
+	session, agent, kind string
+	ts                   int64
+	total, in, out       *int64
+	status, quality      string
+	tokenQuality         string
+	captureVersion       int
+}
+
+func insertStep(t *testing.T, db *sql.DB, r testStep) {
 	t.Helper()
+	if r.session == "" {
+		r.session = "s1"
+	}
+	if r.agent == "" {
+		r.agent = "build"
+	}
+	if r.kind == "" {
+		r.kind = "primary"
+	}
+	if r.status == "" {
+		r.status = "completed"
+	}
+	if r.quality == "" {
+		r.quality = "bounded"
+	}
+	if r.tokenQuality == "" {
+		r.tokenQuality = "legacy"
+	}
+	if r.captureVersion == 0 {
+		r.captureVersion = 3
+	}
 	_, err := db.Exec(`INSERT INTO steps
 		(ts, session_id, agent, provider, model, kind, ttft_ms, total_ms,
-		 input_tokens, output_tokens, context_chars, max_tokens, machine, status)
-		VALUES (?, ?, ?, 'p', 'm', 'primary', 100, ?, ?, ?, 1000, 1000, 'x', ?)`,
-		ts, session, agent, total, in, out, status)
+		 input_tokens, output_tokens, context_chars, max_tokens, machine, status,
+		 capture_version, quality, token_quality)
+		VALUES (?, ?, ?, 'p', 'm', ?, 100, ?, ?, ?, 1000, 1000, 'x', ?, ?, ?, ?)`,
+		r.ts, r.session, r.agent, r.kind, r.total, r.in, r.out,
+		r.status, r.captureVersion, r.quality, r.tokenQuality)
 	if err != nil {
 		t.Fatalf("insert: %v", err)
 	}
 }
 
+func insertStepOld(t *testing.T, db *sql.DB, ts int64, total, in, out *int64) {
+	t.Helper()
+	_, err := db.Exec(`INSERT INTO steps
+		(ts, session_id, agent, provider, model, kind, ttft_ms, total_ms,
+		 input_tokens, output_tokens, context_chars, max_tokens, machine, status,
+		 capture_version, quality)
+		VALUES (?, 's1', 'build', 'p', 'm', 'primary', 100, ?, ?, ?, 1000, 1000, 'x',
+		 'completed', 2, 'bounded')`,
+		ts, total, in, out)
+	if err != nil {
+		t.Fatalf("insert old: %v", err)
+	}
+}
+
 func i64(v int64) *int64 { return &v }
 
-// TestStepDeltasAndSuspect 固定三类情况的换算口径：
-// 正常相减、计数回退取全量、以及错位行被标记（而不是被静默算进档位）。
-func TestStepDeltasAndSuspect(t *testing.T) {
-	db := newTestDB(t)
-	s := "s1"
-	insStep(t, db, s, "build", 1000, i64(500), i64(100), i64(10), "completed")
-	insStep(t, db, s, "build", 2000, i64(800), i64(250), i64(25), "completed")
-	// 计数回退：compaction / 换渠道后从 240 重新开始
-	insStep(t, db, s, "build", 3000, i64(100), i64(240), i64(20), "completed")
-	// 丢了 usage 事件：这一行永远 streaming
-	insStep(t, db, s, "build", 4000, nil, nil, nil, "streaming")
-	// V2 不再把 usage 事件 FIFO 配给下一行；缺失 usage 不应污染当前行。
-	insStep(t, db, s, "build", 5000, i64(300), i64(400), i64(40), "completed")
-	// 声称的完成时间越过下一步开始时间 → 物理上不可能
-	insStep(t, db, s, "build", 6000, i64(1000), i64(450), i64(50), "completed")
-	insStep(t, db, s, "verifier", 6500, i64(200), i64(500), i64(55), "completed")
-	insStep(t, db, "s2", "verifier", 1500, i64(400), i64(700), i64(70), "completed")
+func sampleAt(t *testing.T, samples []stepSample, ts int64) stepSample {
+	t.Helper()
+	for _, s := range samples {
+		if s.ts == ts {
+			return s
+		}
+	}
+	t.Fatalf("找不到 ts=%d 的样本", ts)
+	return stepSample{}
+}
 
-	samples, err := loadSteps(db, "", "", "", "", "")
+// TestOldTokenNotCounted：v1/v2 的会话累计 token 即使非 NULL 也不能进入
+// token 统计；耗时样本保持可用。查询层不再做累计→单步差分。
+func TestOldTokenNotCounted(t *testing.T) {
+	db := newTestDB(t)
+	insertStep(t, db, testStep{ts: 1000, total: i64(500), in: i64(100), out: i64(10),
+		captureVersion: 2, quality: "bounded", tokenQuality: "legacy"})
+	insertStep(t, db, testStep{ts: 2000, total: i64(800), in: i64(250), out: i64(25),
+		captureVersion: 2, quality: "bounded", tokenQuality: "legacy"})
+	// v1 行连耗时都不参与。
+	insertStep(t, db, testStep{ts: 500, total: i64(900), in: i64(999), out: i64(99),
+		captureVersion: 1, quality: "legacy", tokenQuality: "legacy"})
+
+	samples, hasQuality, err := loadSteps(db, "", "", "", "", "")
 	if err != nil {
 		t.Fatalf("loadSteps: %v", err)
 	}
-	if len(samples) != 7 { // streaming 行不进样本
-		t.Fatalf("样本数 = %d, want 7", len(samples))
+	if !hasQuality {
+		t.Fatal("测试库应有 token_quality 列")
 	}
-	want := map[int64]struct {
-		in, out float64
-		suspect bool
-	}{
-		1000: {100, 10, false},
-		2000: {150, 15, false},
-		3000: {240, 20, false}, // 回退：取全量而不是负数
-		5000: {160, 20, false}, // 前一行 streaming 不再导致级联 suspect
-		6000: {50, 10, true},   // 完成时间越过 6500 的开始
-		6500: {50, 5, false},
+	if len(samples) != 2 {
+		t.Fatalf("样本数 = %d, want 2（v1 行不参与耗时）", len(samples))
 	}
-	for _, got := range samples {
-		if got.ts == 1500 { // 另一个 session 的首行，差值等于全量
-			if !got.dIn.Valid || got.dIn.Float64 != 700 || got.dOut.Float64 != 70 {
-				t.Fatalf("s2 首行 delta = %+v, want 700/70", got)
-			}
-			continue
+	for _, s := range samples {
+		if !s.latencyOK {
+			t.Fatalf("ts=%d 应保留耗时样本", s.ts)
 		}
-		w, ok := want[got.ts]
-		if !ok {
-			t.Fatalf("多出样本 ts=%d", got.ts)
-		}
-		if !got.dIn.Valid || got.dIn.Float64 != w.in {
-			t.Fatalf("ts=%d d_in = %+v, want %v", got.ts, got.dIn, w.in)
-		}
-		if !got.dOut.Valid || got.dOut.Float64 != w.out {
-			t.Fatalf("ts=%d d_out = %+v, want %v", got.ts, got.dOut, w.out)
-		}
-		if got.suspect != w.suspect {
-			t.Fatalf("ts=%d suspect = %v, want %v", got.ts, got.suspect, w.suspect)
+		if s.tokenOK || s.inTok.Valid || s.outTok.Valid {
+			t.Fatalf("ts=%d legacy token 不应进入 token 统计：%+v", s.ts, s)
 		}
 	}
 
-	// 过滤在窗口之后：被滤掉的行仍然参与差值链，不能让 delta 跨步。
-	buildOnly, err := loadSteps(db, "build", "", "", "", "")
+	groups, _ := aggregateSamples(samples, false)
+	if len(groups) != 1 {
+		t.Fatalf("分组数 = %d, want 1", len(groups))
+	}
+	if got := groups[0]; got.n != 2 || len(got.tokIn) != 0 || len(got.tokOut) != 0 {
+		t.Fatalf("聚合 = n:%d tokIn:%d tokOut:%d，want 2/0/0",
+			got.n, len(got.tokIn), len(got.tokOut))
+	}
+
+	counts, ok, err := countTokenQuality(db)
+	if err != nil || !ok {
+		t.Fatalf("countTokenQuality: ok=%v err=%v", ok, err)
+	}
+	if formatQualityCounts(counts) != "legacy=3" {
+		t.Fatalf("token 质量计数 = %q, want legacy=3", formatQualityCounts(counts))
+	}
+}
+
+// TestTrustedTokenIsRawSingleStep：message/snapshot_delta 已是单步原值，
+// 第二行必须报 250，而不是再和第一行差分出 150。
+func TestTrustedTokenIsRawSingleStep(t *testing.T) {
+	db := newTestDB(t)
+	insertStep(t, db, testStep{ts: 1000, total: i64(500), in: i64(100), out: i64(10),
+		quality: "exact", tokenQuality: "message"})
+	insertStep(t, db, testStep{ts: 2000, total: i64(800), in: i64(250), out: i64(25),
+		quality: "bounded", tokenQuality: "snapshot_delta"})
+
+	samples, _, err := loadSteps(db, "", "", "", "", "")
 	if err != nil {
-		t.Fatalf("loadSteps build: %v", err)
+		t.Fatalf("loadSteps: %v", err)
 	}
-	if len(buildOnly) != 5 {
-		t.Fatalf("build 样本数 = %d, want 5", len(buildOnly))
+	if len(samples) != 2 {
+		t.Fatalf("样本数 = %d, want 2", len(samples))
 	}
-	for _, got := range buildOnly {
-		if got.ts == 5000 && got.dIn.Float64 != 160 {
-			t.Fatalf("过滤后 ts=5000 d_in = %v, want 160（窗口必须先于过滤）", got.dIn.Float64)
+	first := sampleAt(t, samples, 1000)
+	second := sampleAt(t, samples, 2000)
+	if !first.tokenOK || first.inTok.Float64 != 100 || first.outTok.Float64 != 10 {
+		t.Fatalf("首行 token = %+v，want 100/10 原值", first)
+	}
+	if !second.tokenOK || second.inTok.Float64 != 250 || second.outTok.Float64 != 25 {
+		t.Fatalf("次行 token = %+v，want 250/25 原值（不能再差分）", second)
+	}
+
+	groups, _ := aggregateSamples(samples, false)
+	got := groups[0]
+	if len(got.tokIn) != 2 || got.tokIn[0] != 100 || got.tokIn[1] != 250 {
+		t.Fatalf("tokIn = %v, want [100 250]", got.tokIn)
+	}
+	if len(got.tokOut) != 2 || got.tokOut[0] != 10 || got.tokOut[1] != 25 {
+		t.Fatalf("tokOut = %v, want [10 25]", got.tokOut)
+	}
+}
+
+// TestMissingAmbiguousNotMixed：missing/ambiguous 无法按请求归属，即使
+// 误留了非 NULL 值也不能混进 token 统计；耗时统计保持独立。
+func TestMissingAmbiguousNotMixed(t *testing.T) {
+	db := newTestDB(t)
+	insertStep(t, db, testStep{ts: 1000, total: i64(100), in: i64(100), out: i64(10),
+		quality: "exact", tokenQuality: "message"})
+	insertStep(t, db, testStep{ts: 2000, total: i64(200), in: nil, out: nil,
+		quality: "exact", tokenQuality: "missing"})
+	insertStep(t, db, testStep{ts: 3000, total: i64(300), in: nil, out: nil,
+		quality: "exact", tokenQuality: "ambiguous"})
+	// 防御性回归：即使记录层意外写了非 NULL 值，白名单也不放行。
+	insertStep(t, db, testStep{ts: 4000, total: i64(400), in: i64(999), out: i64(99),
+		quality: "exact", tokenQuality: "ambiguous"})
+
+	samples, _, err := loadSteps(db, "", "", "", "", "")
+	if err != nil {
+		t.Fatalf("loadSteps: %v", err)
+	}
+	if len(samples) != 4 {
+		t.Fatalf("样本数 = %d, want 4（耗时不受 token 质量影响）", len(samples))
+	}
+	for _, s := range samples {
+		if !s.latencyOK {
+			t.Fatalf("ts=%d 应保留耗时样本", s.ts)
 		}
+		if s.ts != 1000 && (s.tokenOK || s.inTok.Valid) {
+			t.Fatalf("ts=%d 的 non-trusted token 不应混入：%+v", s.ts, s)
+		}
+	}
+
+	groups, _ := aggregateSamples(samples, false)
+	got := groups[0]
+	if got.n != 4 || len(got.tokIn) != 1 || got.tokIn[0] != 100 || len(got.tokOut) != 1 {
+		t.Fatalf("聚合 = n:%d tokIn:%v tokOut:%v，want 4/[100]/[10]",
+			got.n, got.tokIn, got.tokOut)
+	}
+
+	counts, _, err := countTokenQuality(db)
+	if err != nil {
+		t.Fatalf("countTokenQuality: %v", err)
+	}
+	if got := formatQualityCounts(counts); got != "message=1,missing=1,ambiguous=2" {
+		t.Fatalf("token 质量计数 = %q, want message=1,missing=1,ambiguous=2", got)
+	}
+}
+
+// TestSuspectOnlyAffectsLatency：suspect 只剔除耗时样本，token 归属可信时
+// 仍要统计；keep-suspect 打开后耗时样本恢复。
+func TestSuspectOnlyAffectsLatency(t *testing.T) {
+	db := newTestDB(t)
+	// 1000 + 1000ms 越过下一步 1500 的开始 → 疑似错位。
+	insertStep(t, db, testStep{ts: 1000, total: i64(1000), in: i64(100), out: i64(10),
+		quality: "exact", tokenQuality: "message"})
+	insertStep(t, db, testStep{ts: 1500, total: i64(200), in: i64(200), out: i64(20),
+		quality: "exact", tokenQuality: "message"})
+
+	samples, _, err := loadSteps(db, "", "", "", "", "")
+	if err != nil {
+		t.Fatalf("loadSteps: %v", err)
+	}
+	if !sampleAt(t, samples, 1000).suspect {
+		t.Fatal("ts=1000 应标记 suspect")
+	}
+
+	groups, _ := aggregateSamples(samples, false)
+	got := groups[0]
+	if got.n != 1 || got.dropped != 1 {
+		t.Fatalf("n=%d dropped=%d，want 1/1", got.n, got.dropped)
+	}
+	if len(got.tokIn) != 2 || got.tokIn[0] != 100 || got.tokIn[1] != 200 {
+		t.Fatalf("suspect 不应影响 token：tokIn=%v", got.tokIn)
+	}
+
+	groups, _ = aggregateSamples(samples, true)
+	if groups[0].n != 2 || groups[0].dropped != 0 {
+		t.Fatalf("keep-suspect 后 n=%d dropped=%d，want 2/0",
+			groups[0].n, groups[0].dropped)
 	}
 
 	n, err := countSuspect(db)
@@ -206,5 +376,122 @@ func TestStepDeltasAndSuspect(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("suspect = %d, want 1", n)
+	}
+}
+
+// TestTokenIndependentOfLatencyQuality：token 质量与耗时质量是两套口径。
+// 即使耗时被标成 incomplete（不参与耗时档位），只要 token 归属可信，
+// 仍应进入 token 统计，且不会把耗时样本数抬高。
+func TestTokenIndependentOfLatencyQuality(t *testing.T) {
+	db := newTestDB(t)
+	insertStep(t, db, testStep{ts: 1000, total: nil, in: i64(50), out: i64(5),
+		status: "incomplete", quality: "incomplete", tokenQuality: "message"})
+	insertStep(t, db, testStep{ts: 2000, total: i64(500), in: i64(100), out: i64(10),
+		quality: "exact", tokenQuality: "message"})
+
+	samples, _, err := loadSteps(db, "", "", "", "", "")
+	if err != nil {
+		t.Fatalf("loadSteps: %v", err)
+	}
+	if len(samples) != 2 {
+		t.Fatalf("样本数 = %d, want 2（token-only 行也要返回）", len(samples))
+	}
+	if sampleAt(t, samples, 1000).latencyOK {
+		t.Fatal("incomplete 行不应计入耗时")
+	}
+
+	groups, _ := aggregateSamples(samples, false)
+	got := groups[0]
+	if got.n != 1 || len(got.tokIn) != 2 || got.tokIn[0] != 50 || got.tokIn[1] != 100 {
+		t.Fatalf("聚合 = n:%d tokIn:%v，want 1/[50 100]", got.n, got.tokIn)
+	}
+}
+
+// TestNoTokenQualityColumn：旧库没有 token_quality 列时，查询降级为
+// 只报耗时，不能因为引用不存在的列而整体报错。
+func TestNoTokenQualityColumn(t *testing.T) {
+	db := newTestDBWith(t, false)
+	insertStepOld(t, db, 1000, i64(500), i64(100), i64(10))
+
+	samples, hasQuality, err := loadSteps(db, "", "", "", "", "")
+	if err != nil {
+		t.Fatalf("loadSteps: %v", err)
+	}
+	if hasQuality {
+		t.Fatal("旧库不应报告 token_quality 可用")
+	}
+	if len(samples) != 1 || !samples[0].latencyOK {
+		t.Fatalf("旧库耗时样本 = %+v，want 1 行", samples)
+	}
+	if samples[0].tokenOK || samples[0].inTok.Valid {
+		t.Fatalf("旧库不应有 token 样本：%+v", samples[0])
+	}
+
+	counts, ok, err := countTokenQuality(db)
+	if err != nil {
+		t.Fatalf("countTokenQuality: %v", err)
+	}
+	if ok || counts != nil {
+		t.Fatalf("旧库 token 质量应为 absent，got ok=%v counts=%v", ok, counts)
+	}
+}
+
+func TestTokenQualityOrdering(t *testing.T) {
+	db := newTestDB(t)
+	qualities := []string{"legacy", "ambiguous", "snapshot_delta", "other", "message", "missing"}
+	for i, q := range qualities {
+		insertStep(t, db, testStep{
+			ts: int64(1000 + i*100), total: i64(100),
+			quality: "exact", tokenQuality: q,
+		})
+	}
+	counts, ok, err := countTokenQuality(db)
+	if err != nil || !ok {
+		t.Fatalf("countTokenQuality: ok=%v err=%v", ok, err)
+	}
+	want := "message=1,snapshot_delta=1,missing=1,ambiguous=1,legacy=1,other=1"
+	if got := formatQualityCounts(counts); got != want {
+		t.Fatalf("质量计数 = %q, want %q", got, want)
+	}
+}
+
+func TestCollectorStats(t *testing.T) {
+	db := newTestDB(t)
+
+	if _, ok, err := collectorStats(db); err != nil || ok {
+		t.Fatalf("缺表时应返回 ok=false，got ok=%v err=%v", ok, err)
+	}
+
+	_, err := db.Exec(`CREATE TABLE collector_runs (
+		run_id TEXT NOT NULL,
+		machine TEXT NOT NULL,
+		started_at INTEGER NOT NULL,
+		heartbeat_at INTEGER,
+		stopped_at INTEGER,
+		duplicate_events INTEGER NOT NULL DEFAULT 0,
+		out_of_order_events INTEGER NOT NULL DEFAULT 0
+	)`)
+	if err != nil {
+		t.Fatalf("schema collector_runs: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO collector_runs
+		(run_id, machine, started_at, heartbeat_at, stopped_at, duplicate_events, out_of_order_events)
+		VALUES ('r1', 'm1', 1000, 1800, 2000, 2, 1),
+		       ('r2', 'm2', 1500, 2100, NULL, 1, 0)`); err != nil {
+		t.Fatalf("insert collector_runs: %v", err)
+	}
+
+	s, ok, err := collectorStats(db)
+	if err != nil || !ok {
+		t.Fatalf("collectorStats: ok=%v err=%v", ok, err)
+	}
+	if s.runs != 2 || s.machines != 2 || s.active != 1 {
+		t.Fatalf("runs/machines/active = %d/%d/%d, want 2/2/1", s.runs, s.machines, s.active)
+	}
+	if s.duplicateEvents != 3 || s.outOfOrderEvents != 1 {
+		t.Fatalf("dup/ooo = %d/%d, want 3/1", s.duplicateEvents, s.outOfOrderEvents)
+	}
+	if !s.lastHeartbeat.Valid || s.lastHeartbeat.Int64 != 2100 {
+		t.Fatalf("last heartbeat = %+v, want 2100", s.lastHeartbeat)
 	}
 }

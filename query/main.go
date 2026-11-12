@@ -10,41 +10,66 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
-// stepSample 是一行 steps 样本：token 已转成单步差值，suspect 标记疑似错位。
+// stepSample 是一行 steps 样本。耗时与 token 各自带口径标记：
+// latencyOK 表示该行计入耗时档位，tokenOK 表示 token 是可信单步原值。
+// suspect 只影响耗时，不影响 token。
 type stepSample struct {
-	ts      int64
-	agent   string
-	kind    string
-	total   sql.NullFloat64
-	ttft    sql.NullFloat64
-	dIn     sql.NullFloat64
-	dOut    sql.NullFloat64
-	suspect bool
+	ts        int64
+	agent     string
+	kind      string
+	total     sql.NullFloat64
+	ttft      sql.NullFloat64
+	model     sql.NullFloat64
+	latencyOK bool
+	tokenOK   bool
+	inTok     sql.NullFloat64
+	outTok    sql.NullFloat64
+	suspect   bool
 }
 
-// loadSteps 读匹配样本。token 的累计→单步换算在 SQL 里做（见 stepsCTE），
-// 这里只负责搬运，方便测试。
-func loadSteps(db *sql.DB, task, provider, model, kind, bucket string) ([]stepSample, error) {
-	query, args := buildStepsQuery(task, provider, model, kind, bucket)
+// loadSteps 读匹配样本。token 直接取记录层写入的单步原值，查询层不再对
+// session 累计值做差分；hasTokenQuality=false 表示旧库还没迁移出该列。
+func loadSteps(db *sql.DB, task, provider, model, kind, bucket string) ([]stepSample, bool, error) {
+	hasTokenQuality, err := stepsHasTokenQuality(db)
+	if err != nil {
+		return nil, false, err
+	}
+	cols, err := tableColumns(db, "steps")
+	if err != nil {
+		return nil, hasTokenQuality, err
+	}
+	intervalExpr := "CASE WHEN quality = 'bounded' THEN total_ms END"
+	if cols["step_interval_ms"] {
+		intervalExpr = "COALESCE(step_interval_ms, " + intervalExpr + ")"
+	}
+	modelExpr := "NULL"
+	if cols["model_ms"] {
+		modelExpr = "CASE WHEN quality = 'exact' THEN model_ms END"
+	}
+	query, args := buildStepsQuery(task, provider, model, kind, bucket, hasTokenQuality, intervalExpr, modelExpr)
 	rows, err := db.Query(query, args...)
 	if err != nil {
-		return nil, err
+		return nil, hasTokenQuality, err
 	}
 	defer rows.Close()
 
 	var out []stepSample
 	for rows.Next() {
 		var s stepSample
-		var suspect int
-		if err := rows.Scan(&s.ts, &s.agent, &s.kind, &s.total, &s.ttft, &suspect, &s.dIn, &s.dOut); err != nil {
-			return nil, err
+		var suspect, latencyOK, tokenOK int
+		if err := rows.Scan(&s.ts, &s.agent, &s.kind, &s.total, &s.ttft, &s.model,
+			&suspect, &latencyOK, &tokenOK, &s.inTok, &s.outTok); err != nil {
+			return nil, hasTokenQuality, err
 		}
 		s.suspect = suspect == 1
+		s.latencyOK = latencyOK == 1
+		s.tokenOK = tokenOK == 1
 		out = append(out, s)
 	}
-	return out, rows.Err()
+	return out, hasTokenQuality, rows.Err()
 }
 
 // resolveDBPath 与 TS 记录层一致：env > flag > XDG > ~/.local/share。
@@ -82,12 +107,18 @@ func usage() {
   budget steps [--task build] [--provider ladder] [--model xxx] [--kind primary] [--ctx-bucket s|m|l]
                [--tokens] [--keep-suspect] [--db PATH]
   budget tools [--tool read] [--db PATH]
-  budget stats [--db PATH]
+  budget stats [--tokens-only] [--group-by kind|collector] [--db PATH]
 
 ctx-bucket 按 context_chars 分档：s<30k, m=30k~120k, l>120k。
-输出一行一组，只给 V2 exact/bounded 样本数与 p50/p90。
-token 由 session 累计计数在查询时换算成单步差值；完成时间越过下一步开始的样本默认
-剔除，行尾标 suspect_excluded；V1 legacy、streaming、incomplete 不参与。
+输出一行一组，只给耗时 exact/bounded 样本数与 p50/p90。
+耗时统计要求 capture_version>=2 且 quality=exact|bounded；完成时间越过下一步
+开始的样本默认剔除，行尾标 suspect_excluded。
+--tokens 只统计 token_quality=message|snapshot_delta 的单步原始值，不再对
+session 累计值做差分；tok_in_n/tok_out_n 是有效 token 样本数，0 表示没有
+可信样本（missing/ambiguous/legacy 不参与）。
+stats --tokens-only 只输出 token_quality 分组计数，不跑耗时统计。
+step_interval_ms 包含工具/权限等待；model_ms 只统计精确模型耗时，缺失显示 -。
+stats --group-by 按请求类型或采集实例+类型显示健康状态、覆盖率和最老悬挂年龄。
 `)
 }
 
@@ -119,7 +150,7 @@ func runSteps(args []string) {
 	model := fs.String("model", "", "模型 ID，空=不限")
 	kind := fs.String("kind", "primary", "请求种类，空=不限")
 	bucket := fs.String("ctx-bucket", "", "上下文分档 s|m|l，空=不限")
-	tokens := fs.Bool("tokens", false, "额外打印单步 token 差值档位")
+	tokens := fs.Bool("tokens", false, "额外打印可信单步 token 原值档位")
 	keepSuspect := fs.Bool("keep-suspect", false, "保留疑似错位样本（默认剔除）")
 	dbPath := fs.String("db", "", "库路径，默认走全局账本")
 	_ = fs.Parse(args)
@@ -130,64 +161,35 @@ func runSteps(args []string) {
 	}
 	defer db.Close()
 
-	samples, err := loadSteps(db, *task, *provider, *model, *kind, *bucket)
+	samples, hasTokenQuality, err := loadSteps(db, *task, *provider, *model, *kind, *bucket)
 	if err != nil {
 		fatal(err)
 	}
+	if *tokens && !hasTokenQuality {
+		fmt.Fprintln(os.Stderr, "budget: steps 尚无 token_quality 列，--tokens 暂无可信单步 token（需等待记录层迁移）")
+	}
 
-	type agg struct {
-		n       int
-		dropped int
-		total   []float64
-		ttft    []float64
-		inTok   []float64
-		outTok  []float64
-	}
-	groups := map[string]*agg{}
-	order := []string{}
-	for _, s := range samples {
-		label := "task=" + s.agent + " kind=" + s.kind
-		a := groups[label]
-		if a == nil {
-			a = &agg{}
-			groups[label] = a
-			order = append(order, label)
-		}
-		if s.suspect && !*keepSuspect {
-			a.dropped++
-			continue
-		}
-		a.n++
-		if s.total.Valid {
-			a.total = append(a.total, s.total.Float64)
-		}
-		if s.ttft.Valid {
-			a.ttft = append(a.ttft, s.ttft.Float64)
-		}
-		if s.dIn.Valid {
-			a.inTok = append(a.inTok, s.dIn.Float64)
-		}
-		if s.dOut.Valid {
-			a.outTok = append(a.outTok, s.dOut.Float64)
-		}
-	}
+	groups, order := aggregateSamples(samples, *keepSuspect)
 	if len(order) == 0 {
 		fmt.Println("steps n=0（无匹配样本）")
 		return
 	}
-	for _, label := range order {
-		a := groups[label]
-		fmt.Printf("steps %s n=%d total_ms p50=%s p90=%s ttft_ms p50=%s p90=%s",
-			label, a.n,
+	for _, a := range groups {
+		fmt.Printf("steps %s n=%d step_interval_ms n=%d p50=%s p90=%s model_ms n=%d p50=%s p90=%s ttft_ms n=%d p50=%s p90=%s",
+			a.label, a.n,
+			len(a.total),
 			ms(Percentile(a.total, 0.5)), ms(Percentile(a.total, 0.9)),
+			len(a.model), ms(Percentile(a.model, 0.5)), ms(Percentile(a.model, 0.9)),
+			len(a.ttft),
 			ms(Percentile(a.ttft, 0.5)), ms(Percentile(a.ttft, 0.9)))
 		if a.dropped > 0 {
 			fmt.Printf(" suspect_excluded=%d", a.dropped)
 		}
 		if *tokens {
-			fmt.Printf(" in_tok p50=%s p90=%s out_tok p50=%s p90=%s",
-				ms(Percentile(a.inTok, 0.5)), ms(Percentile(a.inTok, 0.9)),
-				ms(Percentile(a.outTok, 0.5)), ms(Percentile(a.outTok, 0.9)))
+			fmt.Printf(" tok_in_n=%d tok_out_n=%d in_tok p50=%s p90=%s out_tok p50=%s p90=%s",
+				len(a.tokIn), len(a.tokOut),
+				ms(Percentile(a.tokIn, 0.5)), ms(Percentile(a.tokIn, 0.9)),
+				ms(Percentile(a.tokOut, 0.5)), ms(Percentile(a.tokOut, 0.9)))
 		}
 		fmt.Println()
 	}
@@ -251,13 +253,31 @@ func runTools(args []string) {
 func runStats(args []string) {
 	fs := flag.NewFlagSet("stats", flag.ExitOnError)
 	dbPath := fs.String("db", "", "库路径，默认走全局账本")
+	tokensOnly := fs.Bool("tokens-only", false, "只输出 token_quality 分组计数")
+	groupBy := fs.String("group-by", "", "健康统计分组 kind|collector，空=只输出汇总")
 	_ = fs.Parse(args)
+	if *groupBy != "" && *groupBy != "kind" && *groupBy != "collector" {
+		fatal(fmt.Errorf("无效 group-by：%s（应为 kind 或 collector）", *groupBy))
+	}
 
 	db, err := openReadOnly(resolveDBPath(*dbPath))
 	if err != nil {
 		fatal(err)
 	}
 	defer db.Close()
+
+	quality, hasQuality, err := countTokenQuality(db)
+	if err != nil {
+		fatal(err)
+	}
+	if *tokensOnly {
+		if !hasQuality {
+			fmt.Println("token_quality absent（steps 尚无该列）")
+			return
+		}
+		fmt.Printf("token_quality %s\n", formatQualityCounts(quality))
+		return
+	}
 
 	var steps, done, usable, streaming, incomplete, legacy, sessions, tools int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM steps`).Scan(&steps); err != nil {
@@ -288,8 +308,37 @@ func runStats(args []string) {
 	if err := db.QueryRow(`SELECT COUNT(*) FROM tool_calls`).Scan(&tools); err != nil {
 		fatal(err)
 	}
-	fmt.Printf("stats steps=%d completed=%d usable=%d streaming=%d incomplete=%d legacy=%d suspect=%d sessions=%d tool_calls=%d db=%s\n",
-		steps, done, usable, streaming, incomplete, legacy, suspect, sessions, tools, resolveDBPath(*dbPath))
+
+	line := fmt.Sprintf("stats steps=%d completed=%d usable=%d streaming=%d incomplete=%d legacy=%d suspect=%d sessions=%d tool_calls=%d",
+		steps, done, usable, streaming, incomplete, legacy, suspect, sessions, tools)
+	if hasQuality {
+		line += " token_quality=" + formatQualityCounts(quality)
+	} else {
+		line += " token_quality=absent"
+	}
+
+	summary, hasCollector, err := collectorStats(db)
+	if err != nil {
+		fatal(err)
+	}
+	if !hasCollector {
+		line += " collector_runs=absent"
+	} else {
+		lastHeartbeat := "-"
+		if summary.lastHeartbeat.Valid {
+			lastHeartbeat = fmt.Sprintf("%d", summary.lastHeartbeat.Int64)
+		}
+		line += fmt.Sprintf(" collector_runs=%d collector_machines=%d collector_active=%d collector_duplicate_events=%d collector_out_of_order_events=%d collector_last_heartbeat_ms=%s",
+			summary.runs, summary.machines, summary.active,
+			summary.duplicateEvents, summary.outOfOrderEvents, lastHeartbeat)
+	}
+
+	fmt.Println(line, "db="+resolveDBPath(*dbPath))
+	if *groupBy != "" {
+		if err := printHealth(db, *groupBy, time.Now().UnixMilli()); err != nil {
+			fatal(err)
+		}
+	}
 }
 
 func fatal(err error) {
