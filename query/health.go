@@ -130,6 +130,12 @@ func loadHealth(db *sql.DB, groupBy string, nowMs int64) ([]healthGroup, healthC
 			return nil, caps, err
 		}
 
+		// V1 legacy 行没有采集实例语义（无 runId/回收），不参与健康统计，
+		// 否则 untracked 组的“最老悬挂”会被 35 天前的旧数据刷爆。
+		if captureVersion.Valid && captureVersion.Int64 < 2 {
+			continue
+		}
+
 		collector := ""
 		collectorLabel := "untracked"
 		if groupBy == "collector" && collectorRunID.Valid && collectorRunID.String != "" {

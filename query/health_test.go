@@ -248,6 +248,33 @@ func TestLoadHealthByCollectorHeartbeat(t *testing.T) {
 	}
 }
 
+func TestLoadHealthExcludesV1LegacyRows(t *testing.T) {
+	db := newFullHealthDB(t)
+	// V1 行没有采集实例语义，不参与健康统计；否则 untracked 组的
+	// 最老悬挂年龄会被几十天前的旧数据刷爆。
+	addHealthStep(t, db, healthFixtureStep{ts: 100, kind: "primary", status: "streaming",
+		quality: "pending", captureVersion: hptr(1)})
+	addHealthStep(t, db, healthFixtureStep{ts: 200, kind: "primary", status: "completed",
+		quality: "bounded", captureVersion: hptr(1), total: hptr(50)})
+	addHealthStep(t, db, healthFixtureStep{ts: 300, kind: "primary", status: "streaming",
+		quality: "pending", captureVersion: hptr(2)})
+
+	groups, _, err := loadHealth(db, "kind", 1000)
+	if err != nil {
+		t.Fatalf("loadHealth: %v", err)
+	}
+	if len(groups) != 1 {
+		t.Fatalf("分组数 = %d, want 1", len(groups))
+	}
+	g := groups[0]
+	if g.N != 1 || g.Streaming != 1 {
+		t.Fatalf("健康分组 = n:%d streaming:%d，want 1/1（V1 行不计入）", g.N, g.Streaming)
+	}
+	if g.OldestStreamingAgeMs != 700 {
+		t.Fatalf("最老悬挂 = %d, want 700（只看 V2+ 行）", g.OldestStreamingAgeMs)
+	}
+}
+
 func TestLoadHealthCollectorWithoutRunsTable(t *testing.T) {
 	db := newFullHealthDB(t)
 	addHealthStep(t, db, healthFixtureStep{ts: 1, kind: "primary", status: "streaming",
@@ -293,8 +320,9 @@ func TestLoadHealthMissingNewColumns(t *testing.T) {
 		t.Fatalf("分组数 = %d, want 1", len(groups))
 	}
 	g := groups[0]
-	if g.N != 4 || g.Completed != 4 {
-		t.Fatalf("旧库计数 = n:%d completed:%d，want 4/4", g.N, g.Completed)
+	// capture_version=1 的行按 V1 排除：4 行里 1 行是 V1，只剩 3 行 V2+。
+	if g.N != 3 || g.Completed != 3 {
+		t.Fatalf("旧库计数 = n:%d completed:%d，want 3/3（V1 行排除）", g.N, g.Completed)
 	}
 	if g.ModelN != 0 {
 		t.Fatalf("旧库 model_ms 样本 = %d，want 0（不可 fallback total_ms）", g.ModelN)

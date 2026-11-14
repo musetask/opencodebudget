@@ -117,6 +117,13 @@ CREATE TABLE IF NOT EXISTS collector_runs (
   duplicate_events INTEGER NOT NULL DEFAULT 0,
   out_of_order_events INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS event_samples (
+  type TEXT NOT NULL,
+  collector_run_id TEXT NOT NULL,
+  first_seen_at INTEGER NOT NULL,
+  sample TEXT NOT NULL,
+  PRIMARY KEY (type, collector_run_id)
+);
 `;
 
 /** 全局库路径：env > option > XDG_DATA_HOME > ~/.local/share。 */
@@ -157,6 +164,7 @@ export type BudgetDb = {
   stopCollector(runId: string, now: number): void;
   reapCollectors(machine: string, now: number, leaseMs: number): void;
   getTokenQuality(sessionID: string, start: number, end: number): "missing" | "ambiguous";
+  recordEventSample(collectorRunId: string, type: string, now: number, sample: string): void;
   close(): void;
 };
 
@@ -361,6 +369,10 @@ export function openDb(dbPath: string): BudgetDb {
       const found = db.prepare(`SELECT 1 FROM usage_snapshots WHERE session_id=? AND created>=? AND created<=?
         AND (input_tokens IS NOT NULL OR output_tokens IS NOT NULL OR reasoning_tokens IS NOT NULL OR cache_read IS NOT NULL OR cache_write IS NOT NULL) LIMIT 1`).get(sessionID,start,end);
       return found ? "ambiguous" : "missing";
+    },
+    recordEventSample(collectorRunId, type, now, sample) {
+      db.prepare(`INSERT OR IGNORE INTO event_samples (type, collector_run_id, first_seen_at, sample)
+        VALUES (?, ?, ?, ?)`).run(type, collectorRunId, now, sample);
     },
     close(): void {
       db.close();

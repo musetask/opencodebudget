@@ -70,6 +70,10 @@ function pickTokens(event: unknown): {
 export default Plugin.define({
   id: "opencode-budget-recorder",
   async setup(ctx) {
+    const opts = (ctx.options ?? {}) as Record<string, unknown>;
+    // 测试注入：clock 提供 fake 时钟；quietMs 覆盖会话静默收尾阈值。
+    const clock = typeof opts.clock === "function" ? (opts.clock as () => number) : Date.now;
+    const now = () => clock();
     let db: BudgetDb | null = null;
     try {
       const dbPath = resolveDbPath(
@@ -86,8 +90,12 @@ export default Plugin.define({
     const machine = getMachineFingerprint();
     const runId = randomUUID();
     const leaseMs = 5 * 60 * 1000;
-    db.startCollector(runId, machine, Date.now());
-    db.reapCollectors(machine, Date.now(), leaseMs);
+    const quietMs =
+      typeof opts.quietMs === "number" && Number.isFinite(opts.quietMs)
+        ? opts.quietMs
+        : 10 * 60 * 1000;
+    db.startCollector(runId, machine, now());
+    db.reapCollectors(machine, now(), leaseMs);
     const project: string | null =
       ctx.location.project.canonical ?? ctx.location.directory ?? null;
 
@@ -95,8 +103,16 @@ export default Plugin.define({
     // pending 按 session + kind 分开，避免 title/primary 互相错配。
     const pending = new Map<string, PendingRequest>();
     const pendingTools = new Map<string, PendingTool>();
+    // 每个 session 最近一次收到任何事件的时间：静默收尾的依据。任何事件
+    // （usage/message/status/工具/context）都算活跃，长流不会因时长被误杀。
+    const lastSeen = new Map<string, number>();
     let active = true;
     const key = (sessionID: string, kind: string) => `${sessionID}:${kind}`;
+    const touch = (sessionID: unknown) => {
+      if (typeof sessionID === "string" && sessionID) {
+        lastSeen.set(sessionID, now());
+      }
+    };
 
     const finalize = (
       p: PendingRequest,
@@ -134,17 +150,65 @@ export default Plugin.define({
       }
     };
 
+    // --- 静默收尾：session 超过 quietMs 没有任何事件，视为该轮已结束 ---
+    // 结算时间用最后活跃时刻（真实耗时下界），不用当前时刻（会高估）。
+    const sweepQuiet = () => {
+      if (!db || quietMs <= 0) return;
+      const t = now();
+      for (const p of pending.values()) {
+        if (p.rowId == null) continue;
+        const last = lastSeen.get(p.sessionID);
+        if (last == null || t - last < quietMs) continue;
+        finalize(p, Math.max(last, p.t0), "session_quiet");
+      }
+    };
+
+    // --- 事件形状诊断：每种类型首次到达时记录结构样本（内容截断），用于确认
+    // session.idle 等结束信号是否真的投递到插件。只记形状不记正文。 ---
+    const seenTypes = new Set<string>();
+    const sampleShape = (value: unknown, depth = 0): unknown => {
+      if (value == null || typeof value === "number" || typeof value === "boolean") {
+        return value;
+      }
+      if (typeof value === "string") {
+        return value.length > 64 ? `<len:${value.length}>` : value;
+      }
+      if (Array.isArray(value)) {
+        if (depth >= 3) return `<array:${value.length}>`;
+        return value.slice(0, 8).map((v) => sampleShape(v, depth + 1));
+      }
+      if (typeof value === "object") {
+        if (depth >= 3) return "<object>";
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(value as Record<string, unknown>).slice(0, 24)) {
+          out[k] = sampleShape(v, depth + 1);
+        }
+        return out;
+      }
+      return String(value);
+    };
+    const recordEventSample = (event: unknown) => {
+      if (!db) return;
+      const type = (event as Record<string, unknown>)?.type;
+      if (typeof type !== "string" || !type || seenTypes.has(type)) return;
+      seenTypes.add(type);
+      const sample = JSON.stringify(sampleShape(event));
+      console.error(`[budget-recorder] event first-seen: ${type} ${sample.slice(0, 400)}`);
+      safe(() => db!.recordEventSample(runId, type, now(), sample.slice(0, 4000)));
+    };
+
     // --- 步骤：context 记录模型/上下文/maxTokens；http.request/response 打时间点 ---
     const recordContext = (kind: string) => (event: any) => {
       safe(() => {
         const k = key(event.sessionID, kind);
         const prev = pending.get(k);
-        const now = Date.now();
-        if (prev) finalize(prev, now, "context_boundary");
+        const t = now();
+        touch(event.sessionID);
+        if (prev) finalize(prev, t, "context_boundary");
         pending.set(k, {
           sessionID: event.sessionID,
           // 每次 context hook 都是一次新请求：t0 重置为本次，total 才是一步的耗时。
-          t0: now,
+          t0: t,
           httpStart: null,
           agent: event.agent ?? prev?.agent ?? "unknown",
           provider: event.model?.providerID ?? prev?.provider ?? "unknown",
@@ -167,11 +231,12 @@ export default Plugin.define({
 
     await ctx.session.hook("http.request", (event: any) => {
       safe(() => {
+        touch(event.sessionID);
         const kind = event.kind ?? "primary";
         const k = key(event.sessionID, kind);
         const p = pending.get(k) ?? {
           sessionID: event.sessionID,
-          t0: Date.now(),
+          t0: now(),
           httpStart: null,
           agent: event.agent ?? "unknown",
           provider: event.model?.providerID ?? "unknown",
@@ -181,7 +246,7 @@ export default Plugin.define({
           maxTokens: null,
           rowId: null,
         };
-        p.httpStart = Date.now();
+        p.httpStart = now();
         p.agent = event.agent ?? p.agent;
         pending.set(k, p);
       });
@@ -190,12 +255,13 @@ export default Plugin.define({
     await ctx.session.hook("http.response", (event: any) => {
       safe(() => {
         if (!db) return;
+        touch(event.sessionID);
         const kind = event.kind ?? "primary";
         const p = pending.get(key(event.sessionID, kind));
         if (!p) return;
         if (p.rowId != null) return;
-        const now = Date.now();
-        const ttft = p.httpStart != null ? now - p.httpStart : null;
+        const t = now();
+        const ttft = p.httpStart != null ? t - p.httpStart : null;
         const id = db.insertStep({
           ts: p.t0,
           session_id: event.sessionID,
@@ -228,8 +294,9 @@ export default Plugin.define({
     // --- 工具：before/after 配对算耗时 ---
     await ctx.tool.hook("execute.before", (event: any) => {
       safe(() => {
+        touch(event.sessionID);
         pendingTools.set(`${event.sessionID}:${event.id}`, {
-          t0: Date.now(),
+          t0: now(),
           inputChars: safeChars(event.input),
         });
       });
@@ -238,12 +305,13 @@ export default Plugin.define({
     await ctx.tool.hook("execute.after", (event: any) => {
       safe(() => {
         if (!db) return;
+        touch(event.sessionID);
         const k = `${event.sessionID}:${event.id}`;
         const start = pendingTools.get(k);
         pendingTools.delete(k);
-        const duration = start ? Date.now() - start.t0 : null;
+        const duration = start ? now() - start.t0 : null;
         db.insertTool({
-          ts: start?.t0 ?? Date.now(),
+          ts: start?.t0 ?? now(),
           session_id: event.sessionID,
           agent: event.agent ?? "unknown",
           tool: event.tool,
@@ -269,6 +337,9 @@ export default Plugin.define({
         })) {
           safe(() => {
             if (!db) return;
+            recordEventSample(event);
+            // 任何带 sessionID 的事件都算该 session 活跃（静默收尾的依据）。
+            touch((event as Record<string, any>)?.data?.sessionID);
             const t = pickTokens(event);
             if (t.sessionID && t.done && t.created != null) {
               db.insertUsageSnapshot({
@@ -282,6 +353,7 @@ export default Plugin.define({
                 cache_read: t.cacheRead,
                 cache_write: t.cacheWrite,
               });
+              sweepQuiet();
               return;
             }
             const e = event as Record<string, any>;
@@ -292,7 +364,7 @@ export default Plugin.define({
               typeof sessionID === "string" &&
               (e.type === "session.idle" || statusIdle)
             ) {
-              const at = typeof e.created === "number" ? e.created : Date.now();
+              const at = typeof e.created === "number" ? e.created : now();
               for (const [k, p] of pending) {
                 if (k.startsWith(`${sessionID}:`)) {
                   finalize(p, at, "session_idle");
@@ -300,6 +372,7 @@ export default Plugin.define({
                 }
               }
             }
+            sweepQuiet();
           });
         }
       } catch (err) {
@@ -307,22 +380,23 @@ export default Plugin.define({
           console.error("[budget-recorder] event loop ended:", err);
         }
       } finally {
-        safe(() => db?.stopCollector(runId, Date.now()));
+        safe(() => db?.stopCollector(runId, now()));
         active = false;
       }
     })();
 
     const timeout = setInterval(() => {
       safe(() => {
-        const now = Date.now();
+        const t = now();
         // 活跃实例的慢请求不按 step 年龄超时。租约失效后拒绝旧实例继续结算。
-        if (!db?.heartbeatCollector(runId, now)) {
+        if (!db?.heartbeatCollector(runId, t)) {
           pending.clear();
           active = false;
           controller.abort();
           return;
         }
-        db.reapCollectors(machine, now, leaseMs);
+        db.reapCollectors(machine, t, leaseMs);
+        sweepQuiet();
       });
     }, 60 * 1000);
     timeout.unref();
@@ -332,7 +406,7 @@ export default Plugin.define({
       controller.abort();
       clearInterval(timeout);
       try {
-        db?.stopCollector(runId, Date.now());
+        db?.stopCollector(runId, now());
       } catch (err) {
         console.error("[budget-recorder] stop collector failed:", err);
       } finally {

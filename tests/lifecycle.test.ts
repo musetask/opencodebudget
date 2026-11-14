@@ -143,3 +143,86 @@ it("真实 hook 流中 usage 重复不结算 step，token 不倒灌，清理能�
   assert.equal(last?.status, "incomplete");
   assert.equal(raw.prepare("SELECT duplicate_events d FROM collector_runs").get()?.d, 1);
 });
+
+function harness(t: import("node:test").TestContext, options: Record<string, unknown>) {
+  const state = fixture(t);
+  const hooks = new Map<string, (event: any) => void>();
+  let deliver: ((result: IteratorResult<any>) => void) | undefined;
+  const previous = process.env.OPENCODE_BUDGET_DB;
+  process.env.OPENCODE_BUDGET_DB = state.path;
+  const promise = plugin.setup({
+    options,
+    location: { project: { canonical: null }, directory: process.cwd() },
+    session: { hook: async (name: string, hook: (event: any) => void) => { hooks.set(name, hook); } },
+    tool: { hook: async () => {} },
+    event: { subscribe: ({ signal }: { signal: AbortSignal }) => ({
+      [Symbol.asyncIterator]() { return this; },
+      next() { return new Promise<IteratorResult<any>>(resolve => {
+        deliver = resolve;
+        if (signal.aborted) resolve({ done: true, value: undefined });
+        else signal.addEventListener("abort", () => resolve({ done: true, value: undefined }), { once: true });
+      }); },
+    }) },
+  } as any);
+  if (previous === undefined) delete process.env.OPENCODE_BUDGET_DB;
+  else process.env.OPENCODE_BUDGET_DB = previous;
+  return { ...state, hooks, promise, get deliver() { return deliver; } };
+}
+
+it("会话静默超阈值按最后活跃时刻收尾；活跃会话不受影响", async t => {
+  let fakeNow = 1_000_000;
+  const h = harness(t, { quietMs: 10_000, clock: () => fakeNow });
+  const { hooks, raw } = h;
+  const cleanup = await h.promise;
+  t.after(() => cleanup?.());
+  const begin = (sessionID: string) => {
+    const request = { sessionID, agent: "build", model: { id: "m", providerID: "p" }, options: {}, kind: "primary" };
+    hooks.get("context")!(request);
+    hooks.get("http.request")!(request);
+    hooks.get("http.response")!(request);
+  };
+  const send = async (event: any) => {
+    const deliver = h.deliver;
+    assert.ok(deliver);
+    deliver({ done: false, value: event });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  begin("quiet-session");
+  fakeNow += 2_000;
+  // 静默会话先活跃一次（模拟流式期间的事件），之后彻底沉默
+  await send({ type: "session.usage.updated", id: "u0", created: fakeNow,
+    data: { sessionID: "quiet-session", tokens: { input: 1, output: 1 } } });
+  fakeNow += 10_000;
+  begin("live-session");
+  fakeNow += 1_000; // quiet 会话已静默 11s > quietMs=10s，live 会话刚活跃
+  await send({ type: "session.usage.updated", id: "u1", created: fakeNow,
+    data: { sessionID: "live-session", tokens: { input: 1, output: 1 } } });
+  const quiet = raw.prepare("SELECT * FROM steps WHERE session_id='quiet-session'").get();
+  assert.equal(quiet?.status, "completed");
+  assert.equal(quiet?.completion_source, "session_quiet");
+  assert.equal(quiet?.step_interval_ms, 2_000, "结算时间取最后活跃时刻而不是当前时刻");
+  const live = raw.prepare("SELECT * FROM steps WHERE session_id='live-session'").get();
+  assert.equal(live?.status, "streaming", "活跃会话不被静默收尾");
+});
+
+it("事件形状样本按 (type,collector) 去重记录，长字符串只记长度", async t => {
+  const h = harness(t, {});
+  const { raw } = h;
+  const cleanup = await h.promise;
+  t.after(() => cleanup?.());
+  const send = async (event: any) => {
+    const deliver = h.deliver;
+    assert.ok(deliver);
+    deliver({ done: false, value: event });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const event = { type: "session.usage.updated", id: "e1", created: 123,
+    data: { sessionID: "s", tokens: { input: 1 }, text: "x".repeat(500) } };
+  await send(event);
+  await send({ ...event, id: "e2" });
+  const rows = raw.prepare("SELECT type, sample FROM event_samples").all();
+  assert.equal(rows.length, 1, "同类型同实例只记一次");
+  const sample = JSON.parse(rows[0].sample as string);
+  assert.equal(sample.type, "session.usage.updated");
+  assert.equal(sample.data.text, "<len:500>", "长字符串不落库");
+});
