@@ -114,15 +114,14 @@ cd query
 - `incomplete` 的来源是否为停止或失联的采集实例；旧记录可能仍为 `timeout`；
 - `legacy` 只代表历史 V1 数据，不参与新版统计。
 
-第二版计划：接入带 `messageID` 的 assistant message 完成事件，以真实的
-assistant 完成时间结算 `total_ms`，并从对应 message 读取最终 token 数据，逐步
-替换当前的 `bounded` 结算。第二版开始前不回写历史 `legacy` 数据，避免把旧的
-错位样本伪装成精确数据。
+第二版已接入带 `assistantMessageID` 的 `session.step.*` 事件：`started` 建立
+请求关联，`first-token` 记录首 token，`ended` 结算精确模型耗时并写入最终 token。
+第二版开始前不回写历史 `legacy` 数据，避免把旧的错位样本伪装成精确数据。
 
 ### 采集实例与 token 质量改进
 
-新记录使用 `capture_version=3`。这只是采集格式升级，精确 message 结算仍待实现，
-耗时继续使用 `bounded` 口径。
+新记录使用 `capture_version=3`。完整收到 `session.step.*` 的记录升级为
+`quality=exact`；事件缺失时仍保留 `bounded` 口径。
 
 - 每次插件启动分配独立 `collector_run_id`，在 `collector_runs` 中记录启动时间、
   每分钟心跳和停止时间。正常清理或事件订阅结束时，将该实例留下的 `streaming`
@@ -145,13 +144,14 @@ assistant 完成时间结算 `total_ms`，并从对应 message 读取最终 toke
 | `legacy` | 旧 V1/V2，未证明单步归属 | 保留历史原值，查询不计入 |
 | `missing` | 结算时没有本 step 时间窗口内的有效快照 | `NULL` |
 | `ambiguous` | 窗口内有会话快照，但无法证明单步归属 | `NULL` |
-| `message` | 预留：对应 message 的最终用量 | 单步值 |
+| `message` | `session.step.ended` 对应 message 的最终用量 | 单步值 |
 | `snapshot_delta` | 预留：可证明归属的快照差值 | 单步值 |
 
-当前采集器只生成 `missing/ambiguous`，不会把会话累计 token 写进单步列。
+当前采集器在收到完整 `session.step.*` 事件时生成 `message`，否则生成
+`missing/ambiguous`，不会把会话累计 token 写进单步列。
 `steps --tokens` 只统计 `message/snapshot_delta` 的原始单步值，并显示有效样本数，
 不再对旧数据或跨缺失步骤的累计值做差分。延迟到结算后的快照保留在快照表中，
-不会追溯修改该 step。后续精确 message 结算完成后，才会开始积累可信单步 token。
+不会追溯修改该 step。精确事件缺失的历史 bounded 行仍保持原有质量，不回填猜测值。
 
 ### 耗时口径与分组健康检查
 
@@ -159,8 +159,9 @@ assistant 完成时间结算 `total_ms`，并从对应 message 读取最终 toke
 
 - `step_interval_ms`：从 context 开始到下一同类 context 或 idle 的间隔，包含工具
   执行和权限等待。旧 V2/V3 的 `bounded total_ms` 仅作为这个指标的兼容来源。
-- `model_ms`：预留给精确模型响应流耗时，只读取 `quality=exact` 的明确记录；
-  当前采集器没有精确完成信号，因此保持 `NULL`，显示 `n=0 p50=- p90=-`。
+- `model_ms`：由 `session.step.started` 到 `session.step.ended` 的精确模型步骤耗时，
+  只读取 `quality=exact` 的明确记录。当前使用 `assistantMessageID` 关联，不依赖
+  session 级 FIFO；事件缺失时不伪造 `model_ms`。
 - `ttft_ms`：沿用 `http.request` 到 `http.response` 的现有测量口径。
 
 `total_ms` 暂时保留以兼容旧数据和调用方，新记录同时写入 `step_interval_ms`。

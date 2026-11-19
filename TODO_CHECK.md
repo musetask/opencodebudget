@@ -4,8 +4,9 @@
 计划在新版采集器实际加载并开始写入后运行至少 24 小时，再检查数据。
 提交时间不等于加载时间；以 `collector_runs.started_at` 和新的 V3 记录为准。
 
-本轮先观察采集可靠性、回收和指标口径。精确 message 结算仍未实现，
-`model_ms` 和可信单步 token 暂无样本是预期状态。
+本轮先观察采集可靠性、回收和精确事件覆盖率。`model_ms` 与可信单步 token
+现在应在完整 `session.step.*` 事件出现时逐步产生；事件缺失的 bounded 行仍无
+精确字段是预期状态。
 
 ## 检查方式
 
@@ -57,11 +58,12 @@ sqlite3 -readonly PATH_TO_BUDGET_DB "SELECT kind,quality,status,completion_sourc
 - [ ] **乱序是否可见且不倒退**：晚到或相同时间戳、不同 ID 的事件保留原始快照，
   `out_of_order_events` 可增长，但最新快照时间不应倒退。相同时间戳不代表相同事件；
   无事件 ID 的快照不猜测去重，应单独记录其占比。
-- [ ] **单步 token 是否诚实**：新记录只应出现 `missing/ambiguous`，对应单步 token
-  列保持 `NULL`；旧数据为 token `legacy`，不进入可信 token 统计。当前
-  `tok_in_n=0`、`tok_out_n=0` 不视为采集故障。
-- [ ] **耗时指标是否分开**：新 bounded 完成行写入 `step_interval_ms`，兼容
-  `total_ms`；`model_ms` 保持 `NULL`。工具和权限等待只影响步骤间隔，不冒充模型耗时。
+- [ ] **单步 token 是否诚实**：完整 `session.step.ended` 行应为
+  `token_quality=message` 并有单步 token；事件缺失的 bounded 行才应为
+  `missing/ambiguous`，对应 token 列保持 `NULL`；旧数据为 token `legacy`，不进入
+  可信 token 统计。
+- [ ] **耗时指标是否分开**：精确行写入 `model_ms`，bounded 行只写
+  `step_interval_ms`，兼容 `total_ms`；工具和权限等待只影响步骤间隔，不冒充模型耗时。
 - [ ] **覆盖率是否可解释**：分别记录步骤间隔、精确模型耗时、可信 token 的样本数
   与覆盖率，分母为组内全部 step；不要用一个总 `usable` 掩盖 title 或某实例的问题。
 - [ ] **资源开销是否可接受**：观察快照增量、账本与 WAL 增长，以及实际是否出现
@@ -109,15 +111,15 @@ sqlite3 -readonly PATH_TO_BUDGET_DB "SELECT kind,quality,status,completion_sourc
 
 ## 以后的改进方向
 
-1. **精确完成信号优先**：先确认当前 OpenCode V2 实际暴露的事件与 API，验证
-   请求、message、重试及辅助请求的关联方式。不能只凭 schema 存在某字段就假定
-   插件可读取或事件一定投递，也不恢复 usage FIFO 配对。
-2. **精确模型耗时与单步 token**：取得可关联的响应流结束时间和对应 message 最终
-   usage 后，写入 `model_ms` 与 token `message` 质量。区分流结束和工具执行结束；
-   明确定义模型耗时起点、重试是否计入，再考虑解码速度，数据不全时不计算。
-3. **补齐最后一步与 title 收尾**：静默收尾只是兜底。第二版仍应根据真实完成
-   信号结束最后一步，独立处理 title/compaction/generate；不能依靠下一次
-   context 或 10 分钟静默才知道上一请求已结束。
+1. **验证精确事件覆盖率**：观察 `session.step.started/first-token/ended/failed`
+   是否在 primary、title、compaction、generate 和重试场景稳定投递；确认每条
+   ended 都能关联到一个已写入 step。
+2. **精确模型耗时与单步 token**：已接入 `model_ms` 与 token `message` 质量。
+   继续验证流结束和工具执行结束的边界、重试是否计入，以及 `step.ended` 缺失时
+   bounded 回退是否可审计。
+3. **补齐 title 与失败收尾**：继续验证 title/compaction/generate 是否也发出
+   step 事件；对 `session.step.failed` 增加明确的失败状态和关联记录，不依靠下一次
+   context 或静默才结束。
 4. **可重复的 24 小时健康报告**：给 CLI 增加时间窗口、采集版本或实例过滤，
    同时显示计数增量与覆盖率，减少手工 SQL；检查窗口边界与仍运行样本的口径。
 5. **按证据优化快照成本**：若重复率或写入量明显偏高，确认订阅实例范围与事件

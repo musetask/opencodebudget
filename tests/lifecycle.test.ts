@@ -226,3 +226,38 @@ it("事件形状样本按 (type,collector) 去重记录，长字符串只记长�
   assert.equal(sample.type, "session.usage.updated");
   assert.equal(sample.data.text, "<len:500>", "长字符串不落库");
 });
+
+it("session.step.* 通过 assistantMessageID 精确结算模型耗时与单步 token", async t => {
+  const h = harness(t, {});
+  const { hooks, raw } = h;
+  const cleanup = await h.promise;
+  t.after(() => cleanup?.());
+  const send = async (event: any) => {
+    const deliver = h.deliver;
+    assert.ok(deliver);
+    deliver({ done: false, value: event });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const request = { sessionID: "exact-session", agent: "build", model: { id: "m", providerID: "p" }, options: {}, kind: "primary" };
+  hooks.get("context")!(request);
+  const base = Date.now();
+  await send({ type: "session.step.started", created: base + 5,
+    data: { sessionID: request.sessionID, assistantMessageID: "msg-1", agent: "build",
+      model: { id: "m", providerID: "p" }, started: base } });
+  hooks.get("http.request")!(request);
+  hooks.get("http.response")!(request);
+  await send({ type: "session.step.first-token", created: base + 25,
+    data: { sessionID: request.sessionID, assistantMessageID: "msg-1" } });
+  await send({ type: "session.step.ended", created: base + 125,
+    data: { sessionID: request.sessionID, assistantMessageID: "msg-1", finish: "stop",
+      tokens: { input: 120, output: 8, reasoning: 3, cache: { read: 10, write: 0 } } } });
+  const row = raw.prepare("SELECT * FROM steps WHERE session_id='exact-session'").get();
+  assert.equal(row?.quality, "exact");
+  assert.equal(row?.completion_source, "session_step_ended");
+  assert.equal(row?.token_quality, "message");
+  assert.equal(row?.message_id, "msg-1");
+  assert.equal(row?.model_ms, 125);
+  assert.equal(row?.ttft_ms, 25);
+  assert.equal(row?.input_tokens, 120);
+  assert.equal(row?.output_tokens, 8);
+});

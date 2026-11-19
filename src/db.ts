@@ -28,6 +28,7 @@ export interface StepRow {
   completion_source?: string | null;
   collector_run_id?: string | null;
   token_quality?: string;
+  message_id?: string | null;
   step_interval_ms?: number | null;
   model_ms?: number | null;
 }
@@ -165,6 +166,17 @@ export type BudgetDb = {
   reapCollectors(machine: string, now: number, leaseMs: number): void;
   getTokenQuality(sessionID: string, start: number, end: number): "missing" | "ambiguous";
   recordEventSample(collectorRunId: string, type: string, now: number, sample: string): void;
+  updateStepExact(id: number, patch: {
+    model_ms: number;
+    step_interval_ms?: number | null;
+    ttft_ms?: number | null;
+    input_tokens: number | null;
+    output_tokens: number | null;
+    reasoning_tokens: number | null;
+    cache_read: number | null;
+    cache_write: number | null;
+    message_id: string;
+  }): boolean;
   close(): void;
 };
 
@@ -185,6 +197,7 @@ export function openDb(dbPath: string): BudgetDb {
       completion_source: "TEXT",
       collector_run_id: "TEXT",
       token_quality: "TEXT NOT NULL DEFAULT 'legacy'",
+      message_id: "TEXT",
       step_interval_ms: "INTEGER",
       model_ms: "INTEGER",
     },
@@ -202,11 +215,11 @@ export function openDb(dbPath: string): BudgetDb {
     INSERT INTO steps (ts, session_id, agent, provider, model, kind, ttft_ms, total_ms,
       input_tokens, output_tokens, reasoning_tokens, cache_read, cache_write, context_chars, max_tokens,
       machine, project, status, capture_version, quality, completion_source, collector_run_id, token_quality,
-      step_interval_ms, model_ms)
+      step_interval_ms, model_ms, message_id)
     VALUES (@ts, @session_id, @agent, @provider, @model, @kind, @ttft_ms, @total_ms,
       @input_tokens, @output_tokens, @reasoning_tokens, @cache_read, @cache_write, @context_chars, @max_tokens,
       @machine, @project, @status, @capture_version, @quality, @completion_source, @collector_run_id, @token_quality,
-      @step_interval_ms, @model_ms)
+      @step_interval_ms, @model_ms, @message_id)
   `);
   const updateStepStmt = db.prepare(`
     UPDATE steps SET total_ms = @total_ms, input_tokens = @input_tokens,
@@ -279,6 +292,7 @@ export function openDb(dbPath: string): BudgetDb {
         completion_source: row.completion_source ?? null,
         collector_run_id: row.collector_run_id ?? null,
         token_quality: row.token_quality ?? "legacy",
+        message_id: row.message_id ?? null,
         step_interval_ms: row.step_interval_ms ?? null,
         model_ms: row.model_ms ?? null,
       };
@@ -373,6 +387,19 @@ export function openDb(dbPath: string): BudgetDb {
     recordEventSample(collectorRunId, type, now, sample) {
       db.prepare(`INSERT OR IGNORE INTO event_samples (type, collector_run_id, first_seen_at, sample)
         VALUES (?, ?, ?, ?)`).run(type, collectorRunId, now, sample);
+    },
+    updateStepExact(id, patch) {
+      const result = db.prepare(`UPDATE steps SET model_ms=@model_ms,
+        step_interval_ms=COALESCE(@step_interval_ms, step_interval_ms),
+        ttft_ms=COALESCE(@ttft_ms, ttft_ms), total_ms=@model_ms,
+        input_tokens=@input_tokens, output_tokens=@output_tokens,
+        reasoning_tokens=@reasoning_tokens, cache_read=@cache_read,
+        cache_write=@cache_write, status='completed', quality='exact',
+        completion_source='session_step_ended', token_quality='message',
+        message_id=@message_id
+        WHERE id=@id AND capture_version>=3 AND status IN ('streaming','completed')
+          AND quality IN ('pending','bounded')`).run({ ...patch, id });
+      return result.changes > 0;
     },
     close(): void {
       db.close();

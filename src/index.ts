@@ -15,11 +15,21 @@ interface PendingRequest {
   contextChars: number | null;
   maxTokens: number | null;
   rowId: number | null;
+  messageID: string | null;
 }
 
 interface PendingTool {
   t0: number;
   inputChars: number;
+}
+
+interface ExactStep {
+  sessionID: string;
+  messageID: string;
+  started: number;
+  firstToken: number | null;
+  rowId: number | null;
+  contextStart: number | null;
 }
 
 /** 事件提取：只认实测过的 v2 事件形状，其他一律跳过（返回 done=false），绝不抛。 */
@@ -102,12 +112,73 @@ export default Plugin.define({
     // usage.updated 没有 request/message ID，只能作为 session 累计快照，不能拿来消费 step 队列。
     // pending 按 session + kind 分开，避免 title/primary 互相错配。
     const pending = new Map<string, PendingRequest>();
+    const exactSteps = new Map<string, ExactStep>();
+    const byMessage = new Map<string, { rowId: number; t0: number; httpStart: number | null }>();
     const pendingTools = new Map<string, PendingTool>();
     // 每个 session 最近一次收到任何事件的时间：静默收尾的依据。任何事件
     // （usage/message/status/工具/context）都算活跃，长流不会因时长被误杀。
     const lastSeen = new Map<string, number>();
     let active = true;
     const key = (sessionID: string, kind: string) => `${sessionID}:${kind}`;
+    const messageKey = (sessionID: string, messageID: string) => `${sessionID}:${messageID}`;
+
+    const eventData = (event: unknown): Record<string, any> | null => {
+      const data = (event as Record<string, any>)?.data;
+      return data && typeof data === "object" ? data : null;
+    };
+
+    const handleExactStep = (event: unknown) => {
+      if (!db) return;
+      const e = event as Record<string, any>;
+      const data = eventData(event);
+      if (!data || typeof data.sessionID !== "string" || typeof data.assistantMessageID !== "string") return;
+      const sessionID = data.sessionID;
+      const messageID = data.assistantMessageID;
+      const k = messageKey(sessionID, messageID);
+      const type = e.type;
+      if (type === "session.step.started") {
+        const started = typeof data.started === "number" ? data.started : e.created;
+        if (typeof started !== "number") return;
+        const p = pending.get(key(sessionID, "primary"));
+        const exact: ExactStep = {
+          sessionID,
+          messageID,
+          started,
+          firstToken: null,
+          rowId: p?.rowId ?? null,
+          contextStart: p?.t0 ?? null,
+        };
+        exactSteps.set(k, exact);
+        if (p) p.messageID = messageID;
+        return;
+      }
+      const exact = exactSteps.get(k);
+      if (!exact) return;
+      if (type === "session.step.first-token") {
+        exact.firstToken = typeof e.created === "number" ? e.created : null;
+        return;
+      }
+      if (type !== "session.step.ended") return;
+      const ended = typeof e.created === "number" ? e.created : now();
+      const tokens = data.tokens && typeof data.tokens === "object" ? data.tokens : {};
+      const num = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
+      const cache = tokens.cache && typeof tokens.cache === "object" ? tokens.cache : {};
+      const rowId = exact.rowId ?? pending.get(key(sessionID, "primary"))?.rowId;
+      if (rowId != null) {
+        db.updateStepExact(rowId, {
+          model_ms: Math.max(0, ended - exact.started),
+          step_interval_ms: exact.contextStart == null ? null : Math.max(0, ended - exact.contextStart),
+          ttft_ms: exact.firstToken == null ? null : Math.max(0, exact.firstToken - exact.started),
+          input_tokens: num(tokens.input),
+          output_tokens: num(tokens.output),
+          reasoning_tokens: num(tokens.reasoning),
+          cache_read: num(cache.read),
+          cache_write: num(cache.write),
+          message_id: messageID,
+        });
+      }
+      exactSteps.delete(k);
+    };
     const touch = (sessionID: unknown) => {
       if (typeof sessionID === "string" && sessionID) {
         lastSeen.set(sessionID, now());
@@ -220,6 +291,7 @@ export default Plugin.define({
               ? event.options.maxTokens
               : (prev?.maxTokens ?? null),
           rowId: null,
+          messageID: null,
         });
       });
     };
@@ -245,6 +317,7 @@ export default Plugin.define({
           contextChars: null,
           maxTokens: null,
           rowId: null,
+          messageID: null,
         };
         p.httpStart = now();
         p.agent = event.agent ?? p.agent;
@@ -284,8 +357,9 @@ export default Plugin.define({
           capture_version: 3,
           quality: "pending",
           completion_source: null,
-          collector_run_id: runId,
-          token_quality: "missing",
+           collector_run_id: runId,
+           token_quality: "missing",
+           message_id: p.messageID,
         });
         p.rowId = id;
       });
@@ -338,6 +412,7 @@ export default Plugin.define({
           safe(() => {
             if (!db) return;
             recordEventSample(event);
+            handleExactStep(event);
             // 任何带 sessionID 的事件都算该 session 活跃（静默收尾的依据）。
             touch((event as Record<string, any>)?.data?.sessionID);
             const t = pickTokens(event);
