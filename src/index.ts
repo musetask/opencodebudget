@@ -16,6 +16,8 @@ interface PendingRequest {
   maxTokens: number | null;
   rowId: number | null;
   messageID: string | null;
+  /** 已知的 step 起点（started 早于 http.response 时随行落库）。 */
+  modelStart: number | null;
 }
 
 interface PendingTool {
@@ -104,6 +106,11 @@ export default Plugin.define({
       typeof opts.quietMs === "number" && Number.isFinite(opts.quietMs)
         ? opts.quietMs
         : 10 * 60 * 1000;
+    // title 没有 step 事件，正常情况下靠响应体读完收尾；超时只兜底"拿不到 body"。
+    const titleTimeoutMs =
+      typeof opts.titleTimeoutMs === "number" && Number.isFinite(opts.titleTimeoutMs)
+        ? opts.titleTimeoutMs
+        : 2 * 60 * 1000;
     db.startCollector(runId, machine, now());
     db.reapCollectors(machine, now(), leaseMs);
     const project: string | null =
@@ -118,6 +125,8 @@ export default Plugin.define({
     // 每个 session 最近一次收到任何事件的时间：静默收尾的依据。任何事件
     // （usage/message/status/工具/context）都算活跃，长流不会因时长被误杀。
     const lastSeen = new Map<string, number>();
+    // title 请求的活跃时刻单独记：title 收尾不能等整个 session 静默。
+    const titleSeen = new Map<string, number>();
     let active = true;
     const key = (sessionID: string, kind: string) => `${sessionID}:${kind}`;
     const messageKey = (sessionID: string, messageID: string) => `${sessionID}:${messageID}`;
@@ -149,40 +158,93 @@ export default Plugin.define({
           contextStart: p?.t0 ?? null,
         };
         exactSteps.set(k, exact);
-        if (p) p.messageID = messageID;
+        if (p) {
+          p.messageID = messageID;
+          p.modelStart = started;
+        }
+        // 关联必须落库：实例重载后新实例没有本地状态，只能靠 (session, messageID)
+        // 找回这一行，靠 model_start_at 算 model_ms。
+        // started 可能晚于 http.response（本地 pending 已有行）也可能早于它
+        // （行已写入但还没关联）。早于时只能在很小的时间窗里认领，窗口放宽会把
+        // 同一会话上一次卡住的行错认成这一次（实测 started 与本行 ts 基本同时）。
+        const rowId =
+          p?.rowId ??
+          (db.hasStepMessage(sessionID, messageID)
+            ? null
+            : db.findStreamingStep(sessionID, "primary", started - 2 * 60 * 1000)?.id ?? null);
+        if (rowId != null) db.setStepStart(rowId, messageID, started);
         return;
       }
       const exact = exactSteps.get(k);
-      if (!exact) return;
+      if (!exact) {
+        // 重载或 hook 缺失：没有本地 step，只能按 messageID 从库里认领这一行。
+        if (type === "session.step.ended") settleEnded(sessionID, messageID, e);
+        return;
+      }
       if (type === "session.step.first-token") {
         exact.firstToken = typeof e.created === "number" ? e.created : null;
         return;
       }
       if (type !== "session.step.ended") return;
+      settleEnded(sessionID, messageID, e, exact);
+      exactSteps.delete(k);
+    };
+
+    /** 用 session.step.ended 结算：优先用本地 step，缺失时按 messageID 从库里认领。 */
+    const settleEnded = (
+      sessionID: string,
+      messageID: string,
+      e: Record<string, any>,
+      exact?: ExactStep,
+    ) => {
+      if (!db) return;
+      const data = eventData(e);
+      if (!data) return;
       const ended = typeof e.created === "number" ? e.created : now();
       const tokens = data.tokens && typeof data.tokens === "object" ? data.tokens : {};
-      const num = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
       const cache = tokens.cache && typeof tokens.cache === "object" ? tokens.cache : {};
-      const rowId = exact.rowId ?? pending.get(key(sessionID, "primary"))?.rowId;
-      if (rowId != null) {
-        db.updateStepExact(rowId, {
-          model_ms: Math.max(0, ended - exact.started),
-          step_interval_ms: exact.contextStart == null ? null : Math.max(0, ended - exact.contextStart),
-          ttft_ms: exact.firstToken == null ? null : Math.max(0, exact.firstToken - exact.started),
-          input_tokens: num(tokens.input),
-          output_tokens: num(tokens.output),
-          reasoning_tokens: num(tokens.reasoning),
-          cache_read: num(cache.read),
-          cache_write: num(cache.write),
-          message_id: messageID,
-        });
+      const num = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
+      let rowId = exact ? (exact.rowId ?? pending.get(key(sessionID, "primary"))?.rowId ?? null) : null;
+      let started = exact?.started ?? null;
+      let contextStart = exact?.contextStart ?? null;
+      if (rowId == null || started == null) {
+        const row = db.findStepByMessage(sessionID, messageID);
+        if (row) {
+          rowId = rowId ?? row.id;
+          started = started ?? row.model_start_at;
+          contextStart = contextStart ?? row.ts;
+        }
       }
-      exactSteps.delete(k);
+      // 没有可信起点就不写 model_ms，宁可留着 incomplete 也不猜精确耗时。
+      if (rowId == null || started == null) return;
+      db.updateStepExact(rowId, {
+        model_ms: Math.max(0, ended - started),
+        step_interval_ms: contextStart == null ? null : Math.max(0, ended - contextStart),
+        ttft_ms: exact?.firstToken == null ? null : Math.max(0, exact.firstToken - started),
+        input_tokens: num(tokens.input),
+        output_tokens: num(tokens.output),
+        reasoning_tokens: num(tokens.reasoning),
+        cache_read: num(cache.read),
+        cache_write: num(cache.write),
+        message_id: messageID,
+      });
     };
     const touch = (sessionID: unknown) => {
       if (typeof sessionID === "string" && sessionID) {
         lastSeen.set(sessionID, now());
       }
+    };
+    const touchTitle = (sessionID: unknown, kind: string) => {
+      if (kind === "title" && typeof sessionID === "string" && sessionID) {
+        titleSeen.set(sessionID, now());
+      }
+    };
+
+    // 收尾后从 pending 摘掉，避免已经结算的 entry 被后续请求复用（复用会带旧 t0）。
+    const retire = (p: PendingRequest) => {
+      if (p.kind === "title") titleSeen.delete(p.sessionID);
+      const k = key(p.sessionID, p.kind);
+      if (pending.get(k) === p) pending.delete(k);
     };
 
     const finalize = (
@@ -210,6 +272,59 @@ export default Plugin.define({
         token_quality: db.getTokenQuality(p.sessionID, p.t0, at),
       });
       p.rowId = null;
+      retire(p);
+    };
+
+    // title 请求既没有 session.step.* 事件，也没有结束钩子。能拿到响应体时，
+    // 以"响应体读完"为完成信号：口径仍是 bounded（实测端到端，但无单步 token），
+    // 这样 title 不必等整个 session 静默或采集器退出才收尾。
+    const finalizeTitle = (p: PendingRequest, at: number, source: string) => {
+      if (!db || p.rowId == null || at < p.t0) return;
+      db.updateStepCompletion(p.rowId, {
+        total_ms: Math.max(0, at - p.t0),
+        step_interval_ms: Math.max(0, at - p.t0),
+        model_ms: null,
+        input_tokens: null,
+        output_tokens: null,
+        reasoning_tokens: null,
+        cache_read: null,
+        cache_write: null,
+        status: "completed",
+        quality: "bounded",
+        completion_source: source,
+        // title 响应不计入 session 累计，窗口里出现快照也不能算到它头上。
+        token_quality: "missing",
+      });
+      p.rowId = null;
+      retire(p);
+    };
+
+    // clone 出一份响应流异步读到 done，不影响驱动读取原响应；失败就不猜，
+    // 交给 titleTimeoutMs 兜底。
+    const watchTitleBody = (response: unknown, p: PendingRequest) => {
+      let clone: Response;
+      try {
+        const res = response as Response | undefined;
+        if (!res || typeof res.clone !== "function") return;
+        clone = res.clone();
+      } catch {
+        return;
+      }
+      void (async () => {
+        try {
+          const body = clone.body;
+          if (body) {
+            const reader = body.getReader();
+            for (;;) {
+              const { done } = await reader.read();
+              if (done) break;
+            }
+          }
+          safe(() => finalizeTitle(p, now(), "title_response_end"));
+        } catch {
+          // 读流失败（中断或实现差异）：保持 streaming，交给 title_timeout。
+        }
+      })();
     };
 
     const safe = (fn: () => void) => {
@@ -221,13 +336,26 @@ export default Plugin.define({
       }
     };
 
-    // --- 静默收尾：session 超过 quietMs 没有任何事件，视为该轮已结束 ---
+    // --- 收尾巡检 ---
+    // title：响应体读完会主动收尾；拿不到 body 的，超过 titleTimeoutMs 没有
+    // title 活动就标 incomplete/title_timeout，不留悬挂的 streaming。
+    // 其他类型：session 超过 quietMs 没有任何事件，视为该轮已结束。
     // 结算时间用最后活跃时刻（真实耗时下界），不用当前时刻（会高估）。
     const sweepQuiet = () => {
-      if (!db || quietMs <= 0) return;
+      if (!db) return;
       const t = now();
-      for (const p of pending.values()) {
+      for (const [k, p] of pending) {
         if (p.rowId == null) continue;
+        if (p.kind === "title") {
+          const last = titleSeen.get(p.sessionID) ?? p.t0;
+          if (t - last < titleTimeoutMs) continue;
+          db.markStepIncomplete(p.rowId, "title_timeout");
+          p.rowId = null;
+          pending.delete(k);
+          titleSeen.delete(p.sessionID);
+          continue;
+        }
+        if (quietMs <= 0) continue;
         const last = lastSeen.get(p.sessionID);
         if (last == null || t - last < quietMs) continue;
         finalize(p, Math.max(last, p.t0), "session_quiet");
@@ -274,8 +402,10 @@ export default Plugin.define({
         const k = key(event.sessionID, kind);
         const prev = pending.get(k);
         const t = now();
-        touch(event.sessionID);
+        // 先收尾上一轮再记录本轮活跃：retire 会清掉上一轮的 title 时钟。
         if (prev) finalize(prev, t, "context_boundary");
+        touch(event.sessionID);
+        touchTitle(event.sessionID, kind);
         pending.set(k, {
           sessionID: event.sessionID,
           // 每次 context hook 都是一次新请求：t0 重置为本次，total 才是一步的耗时。
@@ -292,6 +422,7 @@ export default Plugin.define({
               : (prev?.maxTokens ?? null),
           rowId: null,
           messageID: null,
+          modelStart: null,
         });
       });
     };
@@ -305,6 +436,7 @@ export default Plugin.define({
       safe(() => {
         touch(event.sessionID);
         const kind = event.kind ?? "primary";
+        touchTitle(event.sessionID, kind);
         const k = key(event.sessionID, kind);
         const p = pending.get(k) ?? {
           sessionID: event.sessionID,
@@ -318,6 +450,7 @@ export default Plugin.define({
           maxTokens: null,
           rowId: null,
           messageID: null,
+          modelStart: null,
         };
         p.httpStart = now();
         p.agent = event.agent ?? p.agent;
@@ -330,6 +463,7 @@ export default Plugin.define({
         if (!db) return;
         touch(event.sessionID);
         const kind = event.kind ?? "primary";
+        touchTitle(event.sessionID, kind);
         const p = pending.get(key(event.sessionID, kind));
         if (!p) return;
         if (p.rowId != null) return;
@@ -341,7 +475,7 @@ export default Plugin.define({
           agent: p.agent,
           provider: p.provider,
           model: p.model,
-          kind: event.kind ?? p.kind,
+          kind,
           ttft_ms: ttft,
           total_ms: null,
           input_tokens: null,
@@ -360,8 +494,10 @@ export default Plugin.define({
            collector_run_id: runId,
            token_quality: "missing",
            message_id: p.messageID,
+           model_start_at: p.modelStart,
         });
         p.rowId = id;
+        if (kind === "title") watchTitleBody((event as { response?: unknown }).response, p);
       });
     });
 
@@ -441,10 +577,12 @@ export default Plugin.define({
             ) {
               const at = typeof e.created === "number" ? e.created : now();
               for (const [k, p] of pending) {
-                if (k.startsWith(`${sessionID}:`)) {
-                  finalize(p, at, "session_idle");
-                  if (p.rowId == null) pending.delete(k);
-                }
+                if (!k.startsWith(`${sessionID}:`)) continue;
+                // title 有自己的收尾信号（响应体读完 / title_timeout），
+                // 用 session idle 结算会把它算成整段会话时长。
+                if (p.kind === "title") continue;
+                finalize(p, at, "session_idle");
+                if (p.rowId == null) pending.delete(k);
               }
             }
             sweepQuiet();

@@ -144,12 +144,12 @@ it("真实 hook 流中 usage 重复不结算 step，token 不倒灌，清理能�
   assert.equal(raw.prepare("SELECT duplicate_events d FROM collector_runs").get()?.d, 1);
 });
 
-function harness(t: import("node:test").TestContext, options: Record<string, unknown>) {
-  const state = fixture(t);
+/** 在指定库上起一个插件实例（模拟一次加载；同一进程内可起多个代表重载前后）。 */
+function connect(t: import("node:test").TestContext, dbPath: string, options: Record<string, unknown>) {
   const hooks = new Map<string, (event: any) => void>();
   let deliver: ((result: IteratorResult<any>) => void) | undefined;
   const previous = process.env.OPENCODE_BUDGET_DB;
-  process.env.OPENCODE_BUDGET_DB = state.path;
+  process.env.OPENCODE_BUDGET_DB = dbPath;
   const promise = plugin.setup({
     options,
     location: { project: { canonical: null }, directory: process.cwd() },
@@ -166,7 +166,18 @@ function harness(t: import("node:test").TestContext, options: Record<string, unk
   } as any);
   if (previous === undefined) delete process.env.OPENCODE_BUDGET_DB;
   else process.env.OPENCODE_BUDGET_DB = previous;
-  return { ...state, hooks, promise, get deliver() { return deliver; } };
+  return { hooks, promise, get deliver() { return deliver; } };
+}
+
+function harness(t: import("node:test").TestContext, options: Record<string, unknown>) {
+  const state = fixture(t);
+  const conn = connect(t, state.path, options);
+  return {
+    ...state,
+    hooks: conn.hooks,
+    promise: conn.promise,
+    get deliver() { return conn.deliver; },
+  };
 }
 
 it("会话静默超阈值按最后活跃时刻收尾；活跃会话不受影响", async t => {
@@ -260,4 +271,245 @@ it("session.step.* 通过 assistantMessageID 精确结算模型耗时与单步 t
   assert.equal(row?.ttft_ms, 25);
   assert.equal(row?.input_tokens, 120);
   assert.equal(row?.output_tokens, 8);
+});
+
+it("title 以响应体读完收尾：bounded 完成，不等 session 静默", async t => {
+  let fakeNow = 5_000_000;
+  const h = harness(t, { clock: () => fakeNow });
+  const { hooks, raw } = h;
+  const cleanup = await h.promise;
+  t.after(() => cleanup?.());
+  const base = { sessionID: "title-session", agent: "title", model: { id: "m", providerID: "p" }, options: {} };
+  hooks.get("title")!({ ...base, system: [], messages: [] });
+  hooks.get("http.request")!({ ...base, kind: "title" });
+  fakeNow += 300;
+  hooks.get("http.response")!({ ...base, kind: "title",
+    response: new Response(JSON.stringify({ title: "x" })) });
+  const read = () => raw.prepare("SELECT * FROM steps WHERE kind='title'").get();
+  assert.equal(read()?.status, "streaming", "响应体还没读完时保持 streaming");
+  for (let i = 0; i < 50 && read()?.status === "streaming"; i++) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  const row = read();
+  assert.equal(row?.status, "completed");
+  assert.equal(row?.quality, "bounded");
+  assert.equal(row?.completion_source, "title_response_end");
+  assert.equal(row?.token_quality, "missing");
+  assert.equal(row?.total_ms, 300, "结算时刻取响应体读完的那一刻");
+  assert.equal(row?.step_interval_ms, 300);
+  assert.equal(row?.model_ms, null, "title 没有精确模型流耗时");
+});
+
+it("title 拿不到响应体时按 titleTimeoutMs 标 incomplete，不留悬挂", async t => {
+  let fakeNow = 6_000_000;
+  const h = harness(t, { clock: () => fakeNow, titleTimeoutMs: 5_000 });
+  const { hooks, raw } = h;
+  const cleanup = await h.promise;
+  t.after(() => cleanup?.());
+  const send = async (event: any) => {
+    const deliver = h.deliver;
+    assert.ok(deliver);
+    deliver({ done: false, value: event });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const base = { sessionID: "stuck-title", agent: "title", model: { id: "m", providerID: "p" }, options: {} };
+  hooks.get("title")!({ ...base, system: [], messages: [] });
+  hooks.get("http.request")!({ ...base, kind: "title" });
+  hooks.get("http.response")!({ ...base, kind: "title" });
+  fakeNow += 4_000;
+  await send({ type: "session.usage.updated", id: "t-u1", created: fakeNow,
+    data: { sessionID: "other-session", tokens: { input: 1, output: 1 } } });
+  assert.equal(
+    raw.prepare("SELECT status FROM steps WHERE session_id='stuck-title'").get()?.status,
+    "streaming", "未到阈值不收尾",
+  );
+  fakeNow += 2_000;
+  await send({ type: "session.usage.updated", id: "t-u2", created: fakeNow,
+    data: { sessionID: "other-session", tokens: { input: 2, output: 1 } } });
+  const row = raw.prepare("SELECT * FROM steps WHERE session_id='stuck-title'").get();
+  assert.equal(row?.status, "incomplete");
+  assert.equal(row?.completion_source, "title_timeout");
+});
+
+it("title 行不被 session idle 结算成整段会话时长", async t => {
+  let fakeNow = 7_000_000;
+  const h = harness(t, { clock: () => fakeNow, titleTimeoutMs: 60_000 });
+  const { hooks, raw } = h;
+  const cleanup = await h.promise;
+  t.after(() => cleanup?.());
+  const send = async (event: any) => {
+    const deliver = h.deliver;
+    assert.ok(deliver);
+    deliver({ done: false, value: event });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const base = { sessionID: "idle-title", agent: "title", model: { id: "m", providerID: "p" }, options: {} };
+  hooks.get("title")!({ ...base, system: [], messages: [] });
+  hooks.get("http.request")!({ ...base, kind: "title" });
+  hooks.get("http.response")!({ ...base, kind: "title" });
+  fakeNow += 30_000;
+  await send({ type: "session.idle", created: fakeNow, data: { sessionID: "idle-title" } });
+  const row = raw.prepare("SELECT * FROM steps WHERE session_id='idle-title'").get();
+  assert.equal(row?.status, "streaming", "title 只等自己的完成信号或 title_timeout");
+});
+
+it("带 messageID 的精确事件可以补全被回收的行，普通完成信号不行", t => {
+  const { db, raw } = fixture(t);
+  db.startCollector("a", "local", 0);
+  const id = db.insertStep(step({ collector_run_id: "a" }));
+  db.stopCollector("a", 100);
+  db.updateStepCompletion(id, {
+    total_ms: 10, input_tokens: null, output_tokens: null, reasoning_tokens: null,
+    cache_read: null, cache_write: null, status: "completed",
+  });
+  assert.equal(raw.prepare("SELECT status FROM steps WHERE id=?").get(id)?.status, "incomplete",
+    "普通完成信号不能复活已回收的行");
+  assert.equal(db.updateStepExact(id, {
+    model_ms: 50, step_interval_ms: 60, ttft_ms: 10,
+    input_tokens: 7, output_tokens: 3, reasoning_tokens: 1,
+    cache_read: 2, cache_write: 0, message_id: "m1",
+  }), true);
+  const row = raw.prepare("SELECT * FROM steps WHERE id=?").get(id);
+  assert.equal(row?.status, "completed");
+  assert.equal(row?.quality, "exact");
+  assert.equal(row?.completion_source, "session_step_ended");
+  assert.equal(row?.model_ms, 50);
+  assert.equal(row?.input_tokens, 7);
+});
+
+it("setStepStart 落关联；findStepByMessage 只认还需要收尾的行", t => {
+  const { db, raw } = fixture(t);
+  db.startCollector("a", "local", 0);
+  const live = db.insertStep(step({ collector_run_id: "a", ts: 1000 }));
+  db.setStepStart(live, "msg-live", 900);
+  const got = db.findStepByMessage("session", "msg-live");
+  assert.equal(got?.id, live);
+  assert.equal(got?.ts, 1000);
+  assert.equal(got?.model_start_at, 900);
+  db.stopCollector("a", 2000);
+  assert.equal(db.findStepByMessage("session", "msg-live")?.id, live,
+    "collector_stopped 行仍可认领");
+  raw.prepare("UPDATE steps SET status='incomplete', completion_source='title_timeout' WHERE id=?").run(live);
+  assert.equal(db.findStepByMessage("session", "msg-live"), null,
+    "其他原因回收的行不认领");
+  assert.equal(db.findStepByMessage("session", "msg-unknown"), null);
+});
+
+it("没有本地 pending 时按 session 找回无 messageID 的 streaming 主步骤", t => {
+  const { db } = fixture(t);
+  db.startCollector("a", "local", 0);
+  const older = db.insertStep(step({ collector_run_id: "a", ts: 1000 }));
+  db.setStepStart(older, "msg-taken", 900);
+  const fresh = db.insertStep(step({ collector_run_id: "a", ts: 5000 }));
+  assert.equal(db.findStreamingStep("session", "primary", 4000)?.id, fresh);
+  assert.equal(db.findStreamingStep("session", "primary", 6000), null, "窗口外不认领");
+  assert.equal(db.findStreamingStep("session", "title", 0), null, "只找指定类型");
+  db.stopCollector("a", 9000);
+  assert.equal(db.findStreamingStep("session", "primary", 4000)?.id, fresh,
+    "重载回收过的行仍可接管");
+});
+
+it("实例重载后，晚到的 step.ended 按 messageID 补全被回收的行", async t => {
+  const { path, raw } = fixture(t);
+  const base = 2_000_000;
+  const request = { sessionID: "reload-session", agent: "build",
+    model: { id: "m", providerID: "p" }, options: {} };
+  const a = connect(t, path, { clock: () => base });
+  const cleanupA = await a.promise;
+  a.hooks.get("context")!({ ...request, kind: "primary" });
+  a.hooks.get("http.request")!({ ...request, kind: "primary" });
+  a.hooks.get("http.response")!({ ...request, kind: "primary" });
+  const deliverA = a.deliver;
+  assert.ok(deliverA);
+  deliverA({ done: false, value: { type: "session.step.started", created: base + 400,
+    data: { sessionID: request.sessionID, assistantMessageID: "msg-reload", started: base } } });
+  await new Promise(resolve => setImmediate(resolve));
+  const linked = raw.prepare("SELECT id, message_id, model_start_at FROM steps").get();
+  assert.equal(linked?.message_id, "msg-reload", "关联必须落库，重载后才找得回");
+  assert.equal(linked?.model_start_at, base);
+
+  await cleanupA?.(); // 重载：旧实例停止，在途行被回收
+  assert.equal(
+    raw.prepare("SELECT completion_source FROM steps").get()?.completion_source,
+    "collector_stopped",
+  );
+
+  const b = connect(t, path, { clock: () => base });
+  const cleanupB = await b.promise;
+  t.after(() => cleanupB?.());
+  const deliverB = b.deliver;
+  assert.ok(deliverB);
+  deliverB({ done: false, value: { type: "session.step.ended", created: base + 1_500,
+    data: { sessionID: request.sessionID, assistantMessageID: "msg-reload",
+      tokens: { input: 10, output: 2, reasoning: 1, cache: { read: 5, write: 0 } } } } });
+  await new Promise(resolve => setImmediate(resolve));
+  const row = raw.prepare("SELECT * FROM steps WHERE id=?").get(linked?.id);
+  assert.equal(row?.status, "completed");
+  assert.equal(row?.quality, "exact");
+  assert.equal(row?.completion_source, "session_step_ended");
+  assert.equal(row?.model_ms, 1_500);
+  assert.equal(row?.step_interval_ms, 1_500);
+  assert.equal(row?.input_tokens, 10);
+  assert.equal(row?.output_tokens, 2);
+  assert.equal(row?.cache_read, 5);
+  assert.equal(row?.token_quality, "message");
+});
+
+it("重载后新实例收到 step.started，按 session 找回旧实例的 streaming 行", async t => {
+  const { path, raw } = fixture(t);
+  const request = { sessionID: "orphan-session", agent: "build",
+    model: { id: "m", providerID: "p" }, options: {} };
+  const a = connect(t, path, {});
+  const cleanupA = await a.promise;
+  t.after(() => cleanupA?.());
+  a.hooks.get("context")!({ ...request, kind: "primary" });
+  a.hooks.get("http.request")!({ ...request, kind: "primary" });
+  a.hooks.get("http.response")!({ ...request, kind: "primary" });
+  const seeded = raw.prepare("SELECT id, status, message_id FROM steps").get();
+  assert.equal(seeded?.status, "streaming");
+  assert.equal(seeded?.message_id, null);
+
+  const b = connect(t, path, {});
+  const cleanupB = await b.promise;
+  t.after(() => cleanupB?.());
+  const deliverB = b.deliver;
+  assert.ok(deliverB);
+  const started = Date.now() - 500;
+  deliverB({ done: false, value: { type: "session.step.started", created: Date.now(),
+    data: { sessionID: request.sessionID, assistantMessageID: "msg-orphan", started } } });
+  await new Promise(resolve => setImmediate(resolve));
+  const linked = raw.prepare("SELECT message_id, model_start_at FROM steps WHERE id=?").get(seeded?.id);
+  assert.equal(linked?.message_id, "msg-orphan");
+  assert.equal(linked?.model_start_at, started);
+});
+
+it("同一条 step.started 被多个实例收到时只认领一次", async t => {
+  const { path, raw, db } = fixture(t);
+  const request = { sessionID: "dup-session", agent: "build",
+    model: { id: "m", providerID: "p" }, options: {} };
+  const a = connect(t, path, {});
+  const cleanupA = await a.promise;
+  t.after(() => cleanupA?.());
+  a.hooks.get("context")!({ ...request, kind: "primary" });
+  a.hooks.get("http.request")!({ ...request, kind: "primary" });
+  a.hooks.get("http.response")!({ ...request, kind: "primary" });
+  const started = Date.now() - 1_000;
+  const deliverA = a.deliver;
+  assert.ok(deliverA);
+  deliverA({ done: false, value: { type: "session.step.started", created: Date.now(),
+    data: { sessionID: request.sessionID, assistantMessageID: "msg-dup", started } } });
+  await new Promise(resolve => setImmediate(resolve));
+  // 另一条同会话、无 messageID 的 streaming 行（重载前卡住的那种）
+  db.insertStep(step({ session_id: request.sessionID, ts: Date.now() - 500, collector_run_id: null }));
+
+  const b = connect(t, path, {});
+  const cleanupB = await b.promise;
+  t.after(() => cleanupB?.());
+  const deliverB = b.deliver;
+  assert.ok(deliverB);
+  deliverB({ done: false, value: { type: "session.step.started", created: Date.now(),
+    data: { sessionID: request.sessionID, assistantMessageID: "msg-dup", started } } });
+  await new Promise(resolve => setImmediate(resolve));
+  const owners = raw.prepare("SELECT COUNT(*) n FROM steps WHERE message_id='msg-dup'").get();
+  assert.equal(owners?.n, 1, "同一条 message 只能挂到一行");
 });

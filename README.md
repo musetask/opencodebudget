@@ -95,6 +95,23 @@ plan 阶段由插件直接注入粗档位，不用调工具；执行中模型可
   长度，不含正文），并在日志打一行 first-seen。用它可以确认 idle 信号是否
   真的投递到插件、以及真实事件形状，为第二版精确结算提供依据。
 
+### title 收尾（第一版补丁）
+
+title 请求既没有 `session.step.*` 事件，也没有独立的结束钩子，之前只能等
+session 静默或采集器退出才收尾：实测 title 完成率只有 47%，最老一条挂了
+12 分钟，还有一条 `session_quiet` 结算成 4.5 分钟的整段会话时长。补丁改用
+“响应体读完”作为完成信号：
+
+- `http.response` 里 clone 一份响应体异步读到 `done`，不阻塞驱动读取原响应。
+  读完即结算为 `bounded`（`completion_source='title_response_end'`），
+  `total_ms` 取 context hook 到读完的端到端实测，`token_quality='missing'`
+  （title 用量不计入 session 累计，不能用快照推断）。
+- 拿不到 body（实现差异、已被消费、请求中断）时不猜耗时：超过
+  `titleTimeoutMs`（默认 2 分钟）没有 title 活动就标
+  `incomplete/title_timeout`，不留悬挂的 `streaming`。
+- title 不参与 `session.idle`/`session_quiet` 结算，避免把整个会话的后续时长
+  算到这一次 title 请求头上。
+
 ### 运行观察与后续计划
 
 第一版修复已提交，先运行一段时间收集 V2 数据，再根据实际指标决定第二版的
@@ -136,6 +153,27 @@ cd query
   或相同时间戳事件仍保存为原始快照，但不推进最新时间。无 ID 的事件不猜测去重。
   `collector_runs.duplicate_events` 与 `out_of_order_events` 分别记录重复、乱序次数；
   时间相同但 ID 不同的事件计入乱序，不能仅凭时间相同断定重复。
+
+### 实例重载时的在途 step 补全
+
+插件按 location 加载，opencode 每次热重载都会新建实例并为每个 location 分配新的
+`collector_run_id`；旧实例停止时会把在途行标记为 `incomplete/collector_stopped`。
+问题在于同一个模型请求还在同一个进程里继续，`session.step.ended` 稍后仍会到达，
+但新实例没有旧实例的内存状态，之前只能眼看着那一行停在 `incomplete`。
+
+现在把"行 ↔ message"的关联落到库里，让精确事件不再依赖实例身份：
+
+- `session.step.started` 到达时，把 `message_id` 和真实起点 `model_start_at` 写入
+  对应行（`started` 可能晚于 `http.response`，也可能早于它；早于时按
+  session + `primary` + 2 分钟时间窗找回刚写入、还没有 `message_id` 的行，
+  窗口不能再放宽：同一会话上卡住的旧行会被错认成这一次）。
+- `session.step.ended` 若没有本地关联，按 `(session_id, message_id)` 从库里认领
+  行；`model_ms` 用行上的 `model_start_at` 计算，起点未知时不写，宁可留着
+  `incomplete` 也不猜精确耗时。
+- `updateStepExact` 允许把 `incomplete/collector_stopped` 行补全为 `exact`：
+  带 `messageID` 的精确事件可以救回被重载回收的行，其他完成信号仍然不行
+  （`updateStepCompletion` 的限制不变）。
+- title 没有对应的 ended 事件，被重载打断时无法补全，保持 `collector_stopped`。
 
 `token_quality` 与耗时的 `quality` 独立：
 

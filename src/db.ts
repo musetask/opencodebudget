@@ -31,6 +31,8 @@ export interface StepRow {
   message_id?: string | null;
   step_interval_ms?: number | null;
   model_ms?: number | null;
+  /** session.step.started 的 started：重载后靠它算 model_ms。 */
+  model_start_at?: number | null;
 }
 
 export interface UsageSnapshotRow {
@@ -81,7 +83,8 @@ CREATE TABLE IF NOT EXISTS steps (
   status TEXT,
   capture_version INTEGER NOT NULL DEFAULT 1,
   quality TEXT NOT NULL DEFAULT 'legacy',
-  completion_source TEXT
+  completion_source TEXT,
+  model_start_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_steps_session ON steps(session_id, ts);
 CREATE TABLE IF NOT EXISTS tool_calls (
@@ -158,6 +161,17 @@ export type BudgetDb = {
     },
   ): void;
   markStepIncomplete(id: number, source: string): void;
+  /** 把 messageID 与真实 step 起点落到行上：重载后新实例只能靠这两个值找回该行。 */
+  setStepStart(id: number, messageID: string, modelStartAt: number): void;
+  /** 按 (session, messageID) 找回还需要精确收尾的行。 */
+  findStepByMessage(
+    sessionID: string,
+    messageID: string,
+  ): { id: number; ts: number; model_start_at: number | null } | null;
+  /** 这条 message 是否已经关联到任意一行（多实例重复投递时用于去重认领）。 */
+  hasStepMessage(sessionID: string, messageID: string): boolean;
+  /** 没有本地 pending 时，按 session 找回最近一条无 messageID 的 streaming 主步骤。 */
+  findStreamingStep(sessionID: string, kind: string, since: number): { id: number; ts: number } | null;
   insertTool(row: ToolRow): void;
   insertUsageSnapshot(row: UsageSnapshotRow): "accepted" | "duplicate" | "out_of_order";
   startCollector(runId: string, machine: string, now: number): void;
@@ -200,6 +214,7 @@ export function openDb(dbPath: string): BudgetDb {
       message_id: "TEXT",
       step_interval_ms: "INTEGER",
       model_ms: "INTEGER",
+      model_start_at: "INTEGER",
     },
     usage_snapshots: { event_id: "TEXT", collector_run_id: "TEXT" },
   })) {
@@ -215,11 +230,11 @@ export function openDb(dbPath: string): BudgetDb {
     INSERT INTO steps (ts, session_id, agent, provider, model, kind, ttft_ms, total_ms,
       input_tokens, output_tokens, reasoning_tokens, cache_read, cache_write, context_chars, max_tokens,
       machine, project, status, capture_version, quality, completion_source, collector_run_id, token_quality,
-      step_interval_ms, model_ms, message_id)
+      step_interval_ms, model_ms, message_id, model_start_at)
     VALUES (@ts, @session_id, @agent, @provider, @model, @kind, @ttft_ms, @total_ms,
       @input_tokens, @output_tokens, @reasoning_tokens, @cache_read, @cache_write, @context_chars, @max_tokens,
       @machine, @project, @status, @capture_version, @quality, @completion_source, @collector_run_id, @token_quality,
-      @step_interval_ms, @model_ms, @message_id)
+      @step_interval_ms, @model_ms, @message_id, @model_start_at)
   `);
   const updateStepStmt = db.prepare(`
     UPDATE steps SET total_ms = @total_ms, input_tokens = @input_tokens,
@@ -295,6 +310,7 @@ export function openDb(dbPath: string): BudgetDb {
         message_id: row.message_id ?? null,
         step_interval_ms: row.step_interval_ms ?? null,
         model_ms: row.model_ms ?? null,
+        model_start_at: row.model_start_at ?? null,
       };
       const r = insertStepStmt.run(params);
       return Number(r.lastInsertRowid);
@@ -318,6 +334,34 @@ export function openDb(dbPath: string): BudgetDb {
     },
     markStepIncomplete(id, source): void {
       incompleteStepStmt.run({ completion_source: source, id });
+    },
+    setStepStart(id, messageID, modelStartAt) {
+      // 行可能已被重载回收（incomplete/collector_stopped），关联仍要能落上去。
+      db.prepare(`UPDATE steps SET message_id=?, model_start_at=?
+        WHERE id=? AND status IN ('streaming','incomplete')`).run(messageID, modelStartAt, id);
+    },
+    findStepByMessage(sessionID, messageID) {
+      const row = db.prepare(`SELECT id, ts, model_start_at FROM steps
+        WHERE session_id=? AND message_id=? AND capture_version>=3
+          AND (status='streaming'
+            OR (status='completed' AND quality='bounded')
+            OR (status='incomplete' AND completion_source='collector_stopped'))
+        ORDER BY id DESC LIMIT 1`).get(sessionID, messageID);
+      return row ? { id: Number(row.id), ts: Number(row.ts), model_start_at: row.model_start_at == null ? null : Number(row.model_start_at) } : null;
+    },
+    hasStepMessage(sessionID, messageID) {
+      return !!db.prepare(`SELECT 1 FROM steps
+        WHERE session_id=? AND message_id=? AND capture_version>=3 LIMIT 1`).get(sessionID, messageID);
+    },
+    findStreamingStep(sessionID, kind, since) {
+      // 只认还没关联 message 的行；已被重载回收的行同样可以接管。
+      const row = db.prepare(`SELECT id, ts FROM steps
+        WHERE session_id=? AND kind=? AND capture_version>=3
+          AND message_id IS NULL AND ts>=?
+          AND (status='streaming'
+            OR (status='incomplete' AND completion_source='collector_stopped'))
+        ORDER BY id DESC LIMIT 1`).get(sessionID, kind, since);
+      return row ? { id: Number(row.id), ts: Number(row.ts) } : null;
     },
     insertTool(row: ToolRow): void {
       insertToolStmt.run({
@@ -397,8 +441,11 @@ export function openDb(dbPath: string): BudgetDb {
         cache_write=@cache_write, status='completed', quality='exact',
         completion_source='session_step_ended', token_quality='message',
         message_id=@message_id
-        WHERE id=@id AND capture_version>=3 AND status IN ('streaming','completed')
-          AND quality IN ('pending','bounded')`).run({ ...patch, id });
+        WHERE id=@id AND capture_version>=3
+          AND ((status IN ('streaming','completed') AND quality IN ('pending','bounded'))
+            -- 实例重载/退出会把在途行标成 collector_stopped；带 messageID 的精确
+            -- 事件仍然可以补全它，其他完成信号不行。
+            OR (status='incomplete' AND completion_source='collector_stopped'))`).run({ ...patch, id });
       return result.changes > 0;
     },
     close(): void {
