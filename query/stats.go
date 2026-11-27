@@ -66,20 +66,35 @@ func trustedTokenCond() string {
 	return `token_quality IN ('message', 'snapshot_delta')`
 }
 
-// stepsCTE 只负责耗时窗口：在 V2+ 的完整序列（含未完成行）上算相邻值，
-// 外层再按耗时/ token 两套独立口径过滤。
+// stepsCTE 只负责耗时窗口：先按时间窗过滤 V2+ 的完整序列（含未完成行），
+// 再在过滤后的行上算 LEAD，最后外层按耗时/token 两套独立口径过滤。
+//
+// 时间窗必须放在 LEAD 之前：窗口外的下一步不应参与边界样本的 suspect 判定，
+// 否则 [since, until) 的第一个样本会被窗口外的完成时间误判。
 //
 // token 不再在这里做“会话累计值差分”：v1/v2 的累计 token 没有任何可靠的
 // 单步归属，差分只会把错位数据洗白。可信 token 必须是记录层写入的单步原值，
 // 查询层直接搬运，不做二次差分。
-const stepsCTE = `
+func stepsCTE(w timeWindow) (string, []any) {
+	where := "s.capture_version >= 2"
+	var args []any
+	if w.hasSince {
+		where += " AND s.ts >= ?"
+		args = append(args, w.since)
+	}
+	if w.hasUntil {
+		where += " AND s.ts < ?"
+		args = append(args, w.until)
+	}
+	return `
 WITH win AS (
   SELECT s.*,
     LEAD(s.ts) OVER (PARTITION BY s.session_id, s.kind ORDER BY s.ts, s.id) AS next_ts
   FROM steps s
-  WHERE s.capture_version >= 2
+  WHERE ` + where + `
 )
-`
+`, args
+}
 
 // suspectExpr 标出疑似错位行：同一 session+kind 的请求边界中，本行声称的
 // 完成时间晚于下一步开始时间。它只服务于耗时统计；token_quality 是独立
@@ -95,7 +110,7 @@ const suspectExpr = `CASE
 //
 // hasTokenQuality=false 时（尚未迁移的旧库）完全不引用 token_quality 列，
 // 查询仍能跑，只是 token 样本为空。
-func buildStepsQuery(task, provider, model, kind, bucket string, hasTokenQuality bool, durations ...string) (string, []any) {
+func buildStepsQuery(task, provider, model, kind, bucket string, hasTokenQuality bool, w timeWindow, durations ...string) (string, []any) {
 	intervalExpr, modelExpr := "CASE WHEN quality = 'bounded' THEN total_ms END", "NULL"
 	if len(durations) == 2 {
 		intervalExpr, modelExpr = durations[0], durations[1]
@@ -112,7 +127,8 @@ func buildStepsQuery(task, provider, model, kind, bucket string, hasTokenQuality
 		tokenFilter = " OR token_ok = 1"
 	}
 
-	query := stepsCTE + `
+	cte, args := stepsCTE(w)
+	query := cte + `
 SELECT ts, agent, kind, ` + intervalExpr + `, ttft_ms, ` + modelExpr + `, suspect, latency_ok,
   ` + tokenOK + ` AS token_ok,
   ` + tokIn + ` AS tok_in,
@@ -124,7 +140,6 @@ FROM (
   FROM win
 )
 WHERE (latency_ok = 1` + tokenFilter + `)`
-	var args []any
 	if task != "" {
 		query += ` AND agent = ?`
 		args = append(args, task)
@@ -206,16 +221,18 @@ func aggregateSamples(samples []stepSample, keepSuspect bool) ([]*groupAgg, []st
 	return out, order
 }
 
-// countSuspect 数疑似错位行，供 stats 报健康状况。
-func countSuspect(db *sql.DB) (int, error) {
-	q := stepsCTE + `
+// countSuspect 数疑似错位行，供 stats 报健康状况。窗口在 stepsCTE 内先于
+// LEAD 生效，只比较窗口内相邻的 step。
+func countSuspect(db *sql.DB, w timeWindow) (int, error) {
+	cte, args := stepsCTE(w)
+	q := cte + `
 SELECT COUNT(*) FROM (
   SELECT ` + suspectExpr + ` AS suspect FROM win
   WHERE status = 'completed' AND capture_version >= 2
     AND quality IN ('exact', 'bounded')
 ) WHERE suspect = 1`
 	var n int
-	err := db.QueryRow(q).Scan(&n)
+	err := db.QueryRow(q, args...).Scan(&n)
 	return n, err
 }
 
@@ -258,6 +275,106 @@ func tableExists(db *sql.DB, table string) (bool, error) {
 	return n > 0, err
 }
 
+// countRows 数表内满足 extra 且落在 [since, until) 的行。extra 只允许内部
+// 常量条件（不带占位符），窗口参数由 w.where 统一追加。
+func countRows(db *sql.DB, table string, w timeWindow, extra string) (int, error) {
+	query := "SELECT COUNT(*) FROM " + table
+	var conds []string
+	var args []any
+	if extra != "" {
+		// 括号保护 extra 里的 OR，确保窗口条件与整个 extra 是 AND 关系。
+		conds = append(conds, "("+extra+")")
+	}
+	if cond, wargs := w.where("ts"); cond != "" {
+		conds = append(conds, cond)
+		args = append(args, wargs...)
+	}
+	if len(conds) > 0 {
+		query += " WHERE " + strings.Join(conds, " AND ")
+	}
+	var n int
+	err := db.QueryRow(query, args...).Scan(&n)
+	return n, err
+}
+
+// countDistinct 数窗口内某列的不同值，例如 sessions。
+func countDistinct(db *sql.DB, table, column string, w timeWindow) (int, error) {
+	query := "SELECT COUNT(DISTINCT " + column + ") FROM " + table
+	var args []any
+	if cond, wargs := w.where("ts"); cond != "" {
+		query += " WHERE " + cond
+		args = wargs
+	}
+	var n int
+	err := db.QueryRow(query, args...).Scan(&n)
+	return n, err
+}
+
+// completionSourceCount 是 stats --sources 的一行：同一 kind/status 下某个
+// completion_source（NULL/空串归为 unknown）的 V2+ 计数。
+type completionSourceCount struct {
+	Kind   string
+	Status string
+	Source string
+	N      int
+}
+
+// countCompletionSources 汇总 V2+ 的结算来源。返回 ok=false 表示旧库缺少
+// completion_source 或 capture_version 列，不能把“列不存在”报成 0。
+func countCompletionSources(db *sql.DB, w timeWindow) ([]completionSourceCount, bool, error) {
+	cols, err := tableColumns(db, "steps")
+	if err != nil {
+		return nil, false, err
+	}
+	if !cols["completion_source"] || !cols["capture_version"] {
+		return nil, false, nil
+	}
+	query := `SELECT kind, status, source, COUNT(*) FROM (
+		SELECT kind,
+			COALESCE(NULLIF(status, ''), 'unknown') AS status,
+			COALESCE(NULLIF(completion_source, ''), 'unknown') AS source
+		FROM steps
+		WHERE capture_version >= 2`
+	var args []any
+	if cond, wargs := w.where("ts"); cond != "" {
+		query += " AND " + cond
+		args = append(args, wargs...)
+	}
+	query += `
+	) GROUP BY kind, status, source`
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return nil, true, err
+	}
+	defer rows.Close()
+
+	var out []completionSourceCount
+	for rows.Next() {
+		var c completionSourceCount
+		if err := rows.Scan(&c.Kind, &c.Status, &c.Source, &c.N); err != nil {
+			return nil, true, err
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, true, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		if out[i].Status != out[j].Status {
+			return out[i].Status < out[j].Status
+		}
+		// unknown 固定排在已知来源之后，便于一眼看到未标记行。
+		if (out[i].Source == "unknown") != (out[j].Source == "unknown") {
+			return out[j].Source == "unknown"
+		}
+		return out[i].Source < out[j].Source
+	})
+	return out, true, nil
+}
+
 type qualityCount struct {
 	quality string
 	n       int
@@ -274,15 +391,25 @@ var tokenQualityOrder = map[string]int{
 
 // countTokenQuality 报 token 质量分组计数。返回 ok=false 表示 steps 还没有
 // token_quality 列（旧库），调用方应把它和“计数为 0”区分开。
-func countTokenQuality(db *sql.DB) ([]qualityCount, bool, error) {
+func countTokenQuality(db *sql.DB, w timeWindow) ([]qualityCount, bool, error) {
 	has, err := stepsHasTokenQuality(db)
 	if err != nil || !has {
 		return nil, has, err
 	}
-	rows, err := db.Query(`SELECT token_quality, COUNT(*) FROM steps GROUP BY token_quality`)
+	query := `SELECT token_quality, COUNT(*) FROM steps`
+	var args []any
+	if cond, wargs := w.where("ts"); cond != "" {
+		query += ` WHERE ` + cond
+		args = wargs
+	}
+	rows, err := db.Query(query+` GROUP BY token_quality`, args...)
 	if err != nil {
 		return nil, true, err
 	}
+	return scanTokenQuality(rows)
+}
+
+func scanTokenQuality(rows *sql.Rows) ([]qualityCount, bool, error) {
 	defer rows.Close()
 
 	var counts []qualityCount
@@ -337,19 +464,37 @@ type collectorSummary struct {
 
 // collectorStats 汇总 collector_runs。返回 ok=false 表示表还没建，调用方
 // 不能把它当成“0 个采集器”。
-func collectorStats(db *sql.DB) (collectorSummary, bool, error) {
+//
+// 显式窗口按“实例生命周期与窗口有交集”筛选：started_at < until 且
+// (stopped_at IS NULL 或 stopped_at > since)。没有事件级时间戳可切分，
+// duplicate/out_of_order 仍是实例生命周期累计值，窗口只决定纳入哪些实例。
+func collectorStats(db *sql.DB, w timeWindow) (collectorSummary, bool, error) {
 	ok, err := tableExists(db, "collector_runs")
 	if err != nil || !ok {
 		return collectorSummary{}, ok, err
 	}
-	var s collectorSummary
-	var dup, ooo, last sql.NullInt64
-	err = db.QueryRow(`SELECT COUNT(*), COUNT(DISTINCT machine),
+	query := `SELECT COUNT(*), COUNT(DISTINCT machine),
 		COALESCE(SUM(CASE WHEN stopped_at IS NULL THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(duplicate_events), 0),
 		COALESCE(SUM(out_of_order_events), 0),
 		MAX(heartbeat_at)
-		FROM collector_runs`).Scan(
+		FROM collector_runs`
+	var args []any
+	var conds []string
+	if w.hasUntil {
+		conds = append(conds, "started_at < ?")
+		args = append(args, w.until)
+	}
+	if w.hasSince {
+		conds = append(conds, "(stopped_at IS NULL OR stopped_at > ?)")
+		args = append(args, w.since)
+	}
+	if len(conds) > 0 {
+		query += " WHERE " + strings.Join(conds, " AND ")
+	}
+	var s collectorSummary
+	var dup, ooo, last sql.NullInt64
+	err = db.QueryRow(query, args...).Scan(
 		&s.runs, &s.machines, &s.active, &dup, &ooo, &last)
 	if err != nil {
 		return collectorSummary{}, true, err

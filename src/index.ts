@@ -18,9 +18,13 @@ interface PendingRequest {
   messageID: string | null;
   /** 已知的 step 起点（started 早于 http.response 时随行落库）。 */
   modelStart: number | null;
+  /** title 响应流无法观察时的具体失败原因。 */
+  titleFailure?: "title_no_body" | "title_clone_failed" | "title_read_failed";
+  cancelTitleBody?: () => void;
 }
 
 interface PendingTool {
+  sessionID: string;
   t0: number;
   inputChars: number;
 }
@@ -111,6 +115,7 @@ export default Plugin.define({
       typeof opts.titleTimeoutMs === "number" && Number.isFinite(opts.titleTimeoutMs)
         ? opts.titleTimeoutMs
         : 2 * 60 * 1000;
+    const stateTtlMs = Math.max(leaseMs, quietMs, titleTimeoutMs) * 2;
     db.startCollector(runId, machine, now());
     db.reapCollectors(machine, now(), leaseMs);
     const project: string | null =
@@ -120,7 +125,6 @@ export default Plugin.define({
     // pending 按 session + kind 分开，避免 title/primary 互相错配。
     const pending = new Map<string, PendingRequest>();
     const exactSteps = new Map<string, ExactStep>();
-    const byMessage = new Map<string, { rowId: number; t0: number; httpStart: number | null }>();
     const pendingTools = new Map<string, PendingTool>();
     // 每个 session 最近一次收到任何事件的时间：静默收尾的依据。任何事件
     // （usage/message/status/工具/context）都算活跃，长流不会因时长被误杀。
@@ -242,6 +246,8 @@ export default Plugin.define({
 
     // 收尾后从 pending 摘掉，避免已经结算的 entry 被后续请求复用（复用会带旧 t0）。
     const retire = (p: PendingRequest) => {
+      p.cancelTitleBody?.();
+      p.cancelTitleBody = undefined;
       if (p.kind === "title") titleSeen.delete(p.sessionID);
       const k = key(p.sessionID, p.kind);
       if (pending.get(k) === p) pending.delete(k);
@@ -305,24 +311,41 @@ export default Plugin.define({
       let clone: Response;
       try {
         const res = response as Response | undefined;
-        if (!res || typeof res.clone !== "function") return;
+        if (!res || typeof res.clone !== "function") {
+          p.titleFailure = "title_clone_failed";
+          return;
+        }
         clone = res.clone();
       } catch {
+        p.titleFailure = "title_clone_failed";
         return;
       }
       void (async () => {
         try {
           const body = clone.body;
-          if (body) {
-            const reader = body.getReader();
+          if (!body) {
+            p.titleFailure = "title_no_body";
+            return;
+          }
+          const reader = body.getReader();
+          let finished = false;
+          p.cancelTitleBody = () => {
+            if (!finished) void reader.cancel().catch(() => {});
+          };
+          try {
             for (;;) {
               const { done } = await reader.read();
               if (done) break;
             }
+            finished = true;
+          } finally {
+            reader.releaseLock();
+            p.cancelTitleBody = undefined;
           }
           safe(() => finalizeTitle(p, now(), "title_response_end"));
         } catch {
-          // 读流失败（中断或实现差异）：保持 streaming，交给 title_timeout。
+          p.titleFailure = "title_read_failed";
+          // 读流失败（中断或实现差异）：保持 streaming，交给巡检收尾。
         }
       })();
     };
@@ -344,21 +367,42 @@ export default Plugin.define({
     const sweepQuiet = () => {
       if (!db) return;
       const t = now();
-      for (const [k, p] of pending) {
+      for (const p of pending.values()) {
         if (p.rowId == null) continue;
         if (p.kind === "title") {
           const last = titleSeen.get(p.sessionID) ?? p.t0;
           if (t - last < titleTimeoutMs) continue;
-          db.markStepIncomplete(p.rowId, "title_timeout");
+          db.markStepIncomplete(p.rowId, p.titleFailure ?? "title_timeout");
           p.rowId = null;
-          pending.delete(k);
-          titleSeen.delete(p.sessionID);
+          retire(p);
           continue;
         }
         if (quietMs <= 0) continue;
         const last = lastSeen.get(p.sessionID);
         if (last == null || t - last < quietMs) continue;
         finalize(p, Math.max(last, p.t0), "session_quiet");
+      }
+      // 按 session 最近活动回收孤立状态，不按单个工具/step 的年龄回收，
+      // 活跃的长任务仍然可以收到完整的 after/ended。落库关联支持晚到 ended。
+      const expired = (sessionID: string, fallback: number) =>
+        t - (lastSeen.get(sessionID) ?? fallback) >= stateTtlMs;
+      for (const [k, p] of pending) {
+        if (p.rowId == null && expired(p.sessionID, p.t0)) {
+          retire(p);
+        }
+      }
+      for (const [k, exact] of exactSteps) {
+        if (expired(exact.sessionID, exact.started)) exactSteps.delete(k);
+      }
+      for (const [k, tool] of pendingTools) {
+        if (expired(tool.sessionID, tool.t0)) pendingTools.delete(k);
+      }
+      const pendingSessions = new Set([...pending.values()].map(p => p.sessionID));
+      for (const [sessionID, seen] of lastSeen) {
+        if (t - seen >= stateTtlMs && !pendingSessions.has(sessionID)) {
+          lastSeen.delete(sessionID);
+          titleSeen.delete(sessionID);
+        }
       }
     };
 
@@ -403,7 +447,11 @@ export default Plugin.define({
         const prev = pending.get(k);
         const t = now();
         // 先收尾上一轮再记录本轮活跃：retire 会清掉上一轮的 title 时钟。
-        if (prev) finalize(prev, t, "context_boundary");
+        if (prev?.kind === "title" && prev.rowId != null) {
+          db?.markStepIncomplete(prev.rowId, prev.titleFailure ?? "title_superseded");
+          prev.rowId = null;
+          retire(prev);
+        } else if (prev) finalize(prev, t, "context_boundary");
         touch(event.sessionID);
         touchTitle(event.sessionID, kind);
         pending.set(k, {
@@ -506,6 +554,7 @@ export default Plugin.define({
       safe(() => {
         touch(event.sessionID);
         pendingTools.set(`${event.sessionID}:${event.id}`, {
+          sessionID: event.sessionID,
           t0: now(),
           inputChars: safeChars(event.input),
         });
@@ -540,6 +589,15 @@ export default Plugin.define({
 
     // --- 事件流：usage 只更新 session 累计快照；step 在 context 边界或 session idle 结算 ---
     const controller = new AbortController();
+    let timeout: ReturnType<typeof setInterval> | undefined;
+    const clearState = () => {
+      for (const p of pending.values()) p.cancelTitleBody?.();
+      pending.clear();
+      exactSteps.clear();
+      pendingTools.clear();
+      lastSeen.clear();
+      titleSeen.clear();
+    };
     void (async () => {
       try {
         for await (const event of ctx.event.subscribe({
@@ -595,15 +653,17 @@ export default Plugin.define({
       } finally {
         safe(() => db?.stopCollector(runId, now()));
         active = false;
+        clearInterval(timeout);
+        clearState();
       }
     })();
 
-    const timeout = setInterval(() => {
+    timeout = setInterval(() => {
       safe(() => {
         const t = now();
         // 活跃实例的慢请求不按 step 年龄超时。租约失效后拒绝旧实例继续结算。
         if (!db?.heartbeatCollector(runId, t)) {
-          pending.clear();
+          clearState();
           active = false;
           controller.abort();
           return;
@@ -618,6 +678,7 @@ export default Plugin.define({
       active = false;
       controller.abort();
       clearInterval(timeout);
+      clearState();
       try {
         db?.stopCollector(runId, now());
       } catch (err) {

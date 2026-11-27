@@ -328,7 +328,7 @@ it("title 拿不到响应体时按 titleTimeoutMs 标 incomplete，不留悬挂"
     data: { sessionID: "other-session", tokens: { input: 2, output: 1 } } });
   const row = raw.prepare("SELECT * FROM steps WHERE session_id='stuck-title'").get();
   assert.equal(row?.status, "incomplete");
-  assert.equal(row?.completion_source, "title_timeout");
+  assert.equal(row?.completion_source, "title_clone_failed");
 });
 
 it("title 行不被 session idle 结算成整段会话时长", async t => {

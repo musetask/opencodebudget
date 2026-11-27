@@ -219,3 +219,33 @@ step，不把缺失数据当作 0 毫秒或 0 token。健康统计只覆盖 `cap
 的行；V1 legacy 行没有采集实例语义，不参与分组（否则 untracked 组的最老悬挂
 会被几十天前的旧数据刷爆）。按实例分组还区分心跳活跃、过期、已停止和身份
 未知的实例，避免仅凭总 `usable` 或 `suspect=0` 判断采集健康。
+
+### 查询时间窗与结算来源
+
+`steps`、`tools`、`stats` 都支持 `--since` / `--until`，窗口为左闭右开
+`[since, until)`：
+
+- `--since` 接受正的 `Nd`（如 `3d`，可带小数）或 RFC3339；`0d`、负数、
+  `NaN/Inf` 和会溢出 `int64` 纳秒的时长会被拒绝。
+- `--until` 只接受 RFC3339，且必须晚于 `--since`；只给 `--since` 时上界取
+  当前时间，只给 `--until` 时下界不设。
+- 两个参数都不给时保持全时段统计；给了任一参数时会在结果前打印
+  `window since=... until=...`。
+- `stats` 的 `steps/completed/usable/streaming/incomplete/legacy/suspect`、
+  token 质量、session/tool 计数、采集实例汇总和 `--group-by` 健康分组使用
+  同一窗口，避免汇总数字与实际分组口径不一致。
+- 时间窗先过滤、再计算相邻 step：`steps` 的 suspect 判定只比较窗口内的
+  下一步，不会因为窗口外样本把边界行误剔。
+- `collector_runs` 按“实例生命周期与窗口有交集”统计（`started_at < until`
+  且未停止或 `stopped_at > since`）；重复/乱序计数器仍是实例生命周期累计值，
+  窗口只决定纳入哪些实例。
+
+结算来源汇总可单独打开：
+
+```sh
+./query/query stats --sources
+```
+
+按 `kind`、`status`、`completion_source` 输出 `capture_version>=2` 的计数，
+并受同一时间窗限制。`completion_source` 为 `NULL`（或空串）时记为
+`unknown`；旧库缺少该列时输出 `sources absent`，不会把“列不存在”报成 0。

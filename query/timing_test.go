@@ -16,7 +16,7 @@ func TestTimingMetricsStaySeparate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	samples, _, err := loadSteps(db, "", "", "", "", "")
+	samples, _, err := loadSteps(db, "", "", "", "", "", timeWindow{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +47,7 @@ func TestHealthRejectsModelDurationOnBoundedRow(t *testing.T) {
 	if _, err := db.Exec(`UPDATE steps SET model_ms=500`); err != nil {
 		t.Fatal(err)
 	}
-	groups, _, err := loadHealth(db, "kind", 2000)
+	groups, _, err := loadHealth(db, "kind", 2000, timeWindow{})
 	if err != nil {
 		t.Fatal(err)
 	}

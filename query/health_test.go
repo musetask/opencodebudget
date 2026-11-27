@@ -142,7 +142,7 @@ func TestLoadHealthByKind(t *testing.T) {
 		total: hptr(50), tokenQuality: "legacy",
 	})
 
-	groups, caps, err := loadHealth(db, "kind", now)
+	groups, caps, err := loadHealth(db, "kind", now, timeWindow{})
 	if err != nil {
 		t.Fatalf("loadHealth: %v", err)
 	}
@@ -214,7 +214,7 @@ func TestLoadHealthByCollectorHeartbeat(t *testing.T) {
 	addHealthStep(t, db, healthFixtureStep{ts: 5, kind: "primary", status: "streaming",
 		quality: "pending"})
 
-	groups, caps, err := loadHealth(db, "collector", now)
+	groups, caps, err := loadHealth(db, "collector", now, timeWindow{})
 	if err != nil {
 		t.Fatalf("loadHealth: %v", err)
 	}
@@ -259,7 +259,7 @@ func TestLoadHealthExcludesV1LegacyRows(t *testing.T) {
 	addHealthStep(t, db, healthFixtureStep{ts: 300, kind: "primary", status: "streaming",
 		quality: "pending", captureVersion: hptr(2)})
 
-	groups, _, err := loadHealth(db, "kind", 1000)
+	groups, _, err := loadHealth(db, "kind", 1000, timeWindow{})
 	if err != nil {
 		t.Fatalf("loadHealth: %v", err)
 	}
@@ -280,7 +280,7 @@ func TestLoadHealthCollectorWithoutRunsTable(t *testing.T) {
 	addHealthStep(t, db, healthFixtureStep{ts: 1, kind: "primary", status: "streaming",
 		quality: "pending", collectorRunID: "run_x"})
 
-	groups, caps, err := loadHealth(db, "collector", 100)
+	groups, caps, err := loadHealth(db, "collector", 100, timeWindow{})
 	if err != nil {
 		t.Fatalf("loadHealth: %v", err)
 	}
@@ -309,7 +309,7 @@ func TestLoadHealthMissingNewColumns(t *testing.T) {
 	insert(3, 2, "exact", hptr(70), "completed")
 	insert(4, 2, "bounded", nil, "completed")
 
-	groups, caps, err := loadHealth(db, "kind", 1000)
+	groups, caps, err := loadHealth(db, "kind", 1000, timeWindow{})
 	if err != nil {
 		t.Fatalf("loadHealth old schema: %v", err)
 	}
@@ -344,7 +344,7 @@ func TestLoadHealthNoStepsTable(t *testing.T) {
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { db.Close() })
 
-	groups, _, err := loadHealth(db, "kind", 1)
+	groups, _, err := loadHealth(db, "kind", 1, timeWindow{})
 	if err != nil {
 		t.Fatalf("缺 steps 表不应报错: %v", err)
 	}
@@ -403,7 +403,7 @@ func TestPrintHealthNoRows(t *testing.T) {
 	os.Stdout = w
 	defer func() { os.Stdout = old }()
 
-	printErr := printHealth(db, "kind", 1)
+	printErr := printHealth(db, "kind", 1, timeWindow{})
 	_ = w.Close()
 	os.Stdout = old
 	data, readErr := io.ReadAll(r)

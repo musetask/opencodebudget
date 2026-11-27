@@ -37,7 +37,7 @@ func TestMs(t *testing.T) {
 }
 
 func TestBuildStepsQuery(t *testing.T) {
-	q, args := buildStepsQuery("build", "ladder", "", "primary", "m", true)
+	q, args := buildStepsQuery("build", "ladder", "", "primary", "m", true, timeWindow{})
 	for _, frag := range []string{
 		"status = 'completed'",
 		"quality IN ('exact', 'bounded')",
@@ -64,7 +64,7 @@ func TestBuildStepsQuery(t *testing.T) {
 		t.Fatalf("args = %v, want 3", args)
 	}
 
-	q2, args2 := buildStepsQuery("", "", "", "", "xx", false)
+	q2, args2 := buildStepsQuery("", "", "", "", "xx", false, timeWindow{})
 	for _, frag := range []string{"AND agent", "AND provider", "AND model", "AND kind", "AND context_chars", "token_quality"} {
 		if strings.Contains(q2, frag) {
 			t.Fatalf("全空/旧库不应有 %q：%s", frag, q2)
@@ -219,7 +219,7 @@ func TestOldTokenNotCounted(t *testing.T) {
 	insertStep(t, db, testStep{ts: 500, total: i64(900), in: i64(999), out: i64(99),
 		captureVersion: 1, quality: "legacy", tokenQuality: "legacy"})
 
-	samples, hasQuality, err := loadSteps(db, "", "", "", "", "")
+	samples, hasQuality, err := loadSteps(db, "", "", "", "", "", timeWindow{})
 	if err != nil {
 		t.Fatalf("loadSteps: %v", err)
 	}
@@ -247,7 +247,7 @@ func TestOldTokenNotCounted(t *testing.T) {
 			got.n, len(got.tokIn), len(got.tokOut))
 	}
 
-	counts, ok, err := countTokenQuality(db)
+	counts, ok, err := countTokenQuality(db, timeWindow{})
 	if err != nil || !ok {
 		t.Fatalf("countTokenQuality: ok=%v err=%v", ok, err)
 	}
@@ -265,7 +265,7 @@ func TestTrustedTokenIsRawSingleStep(t *testing.T) {
 	insertStep(t, db, testStep{ts: 2000, total: i64(800), in: i64(250), out: i64(25),
 		quality: "bounded", tokenQuality: "snapshot_delta"})
 
-	samples, _, err := loadSteps(db, "", "", "", "", "")
+	samples, _, err := loadSteps(db, "", "", "", "", "", timeWindow{})
 	if err != nil {
 		t.Fatalf("loadSteps: %v", err)
 	}
@@ -305,7 +305,7 @@ func TestMissingAmbiguousNotMixed(t *testing.T) {
 	insertStep(t, db, testStep{ts: 4000, total: i64(400), in: i64(999), out: i64(99),
 		quality: "exact", tokenQuality: "ambiguous"})
 
-	samples, _, err := loadSteps(db, "", "", "", "", "")
+	samples, _, err := loadSteps(db, "", "", "", "", "", timeWindow{})
 	if err != nil {
 		t.Fatalf("loadSteps: %v", err)
 	}
@@ -328,7 +328,7 @@ func TestMissingAmbiguousNotMixed(t *testing.T) {
 			got.n, got.tokIn, got.tokOut)
 	}
 
-	counts, _, err := countTokenQuality(db)
+	counts, _, err := countTokenQuality(db, timeWindow{})
 	if err != nil {
 		t.Fatalf("countTokenQuality: %v", err)
 	}
@@ -347,7 +347,7 @@ func TestSuspectOnlyAffectsLatency(t *testing.T) {
 	insertStep(t, db, testStep{ts: 1500, total: i64(200), in: i64(200), out: i64(20),
 		quality: "exact", tokenQuality: "message"})
 
-	samples, _, err := loadSteps(db, "", "", "", "", "")
+	samples, _, err := loadSteps(db, "", "", "", "", "", timeWindow{})
 	if err != nil {
 		t.Fatalf("loadSteps: %v", err)
 	}
@@ -370,7 +370,7 @@ func TestSuspectOnlyAffectsLatency(t *testing.T) {
 			groups[0].n, groups[0].dropped)
 	}
 
-	n, err := countSuspect(db)
+	n, err := countSuspect(db, timeWindow{})
 	if err != nil {
 		t.Fatalf("countSuspect: %v", err)
 	}
@@ -389,7 +389,7 @@ func TestTokenIndependentOfLatencyQuality(t *testing.T) {
 	insertStep(t, db, testStep{ts: 2000, total: i64(500), in: i64(100), out: i64(10),
 		quality: "exact", tokenQuality: "message"})
 
-	samples, _, err := loadSteps(db, "", "", "", "", "")
+	samples, _, err := loadSteps(db, "", "", "", "", "", timeWindow{})
 	if err != nil {
 		t.Fatalf("loadSteps: %v", err)
 	}
@@ -413,7 +413,7 @@ func TestNoTokenQualityColumn(t *testing.T) {
 	db := newTestDBWith(t, false)
 	insertStepOld(t, db, 1000, i64(500), i64(100), i64(10))
 
-	samples, hasQuality, err := loadSteps(db, "", "", "", "", "")
+	samples, hasQuality, err := loadSteps(db, "", "", "", "", "", timeWindow{})
 	if err != nil {
 		t.Fatalf("loadSteps: %v", err)
 	}
@@ -427,7 +427,7 @@ func TestNoTokenQualityColumn(t *testing.T) {
 		t.Fatalf("旧库不应有 token 样本：%+v", samples[0])
 	}
 
-	counts, ok, err := countTokenQuality(db)
+	counts, ok, err := countTokenQuality(db, timeWindow{})
 	if err != nil {
 		t.Fatalf("countTokenQuality: %v", err)
 	}
@@ -445,7 +445,7 @@ func TestTokenQualityOrdering(t *testing.T) {
 			quality: "exact", tokenQuality: q,
 		})
 	}
-	counts, ok, err := countTokenQuality(db)
+	counts, ok, err := countTokenQuality(db, timeWindow{})
 	if err != nil || !ok {
 		t.Fatalf("countTokenQuality: ok=%v err=%v", ok, err)
 	}
@@ -458,7 +458,7 @@ func TestTokenQualityOrdering(t *testing.T) {
 func TestCollectorStats(t *testing.T) {
 	db := newTestDB(t)
 
-	if _, ok, err := collectorStats(db); err != nil || ok {
+	if _, ok, err := collectorStats(db, timeWindow{}); err != nil || ok {
 		t.Fatalf("缺表时应返回 ok=false，got ok=%v err=%v", ok, err)
 	}
 
@@ -481,7 +481,7 @@ func TestCollectorStats(t *testing.T) {
 		t.Fatalf("insert collector_runs: %v", err)
 	}
 
-	s, ok, err := collectorStats(db)
+	s, ok, err := collectorStats(db, timeWindow{})
 	if err != nil || !ok {
 		t.Fatalf("collectorStats: ok=%v err=%v", ok, err)
 	}
