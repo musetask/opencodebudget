@@ -100,7 +100,6 @@ CREATE TABLE IF NOT EXISTS tool_calls (
   output_chars INTEGER,
   machine TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_tools_session ON tool_calls(session_id, ts);
 CREATE TABLE IF NOT EXISTS usage_snapshots (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id TEXT NOT NULL,
@@ -121,12 +120,14 @@ CREATE TABLE IF NOT EXISTS collector_runs (
   duplicate_events INTEGER NOT NULL DEFAULT 0,
   out_of_order_events INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS event_samples (
-  type TEXT NOT NULL,
+-- 事件形状样本按 type 全局只保留一行：旧表以 (type, collector_run_id) 为主键，
+-- 每次热重载都会重新写一遍，长期把库撑大。形状变化时由 recordEventSample 覆盖。
+CREATE TABLE IF NOT EXISTS event_shapes (
+  type TEXT PRIMARY KEY,
   collector_run_id TEXT NOT NULL,
   first_seen_at INTEGER NOT NULL,
-  sample TEXT NOT NULL,
-  PRIMARY KEY (type, collector_run_id)
+  last_seen_at INTEGER NOT NULL,
+  sample TEXT NOT NULL
 );
 `;
 
@@ -170,6 +171,8 @@ export type BudgetDb = {
   ): { id: number; ts: number; model_start_at: number | null } | null;
   /** 这条 message 是否已经关联到任意一行（多实例重复投递时用于去重认领）。 */
   hasStepMessage(sessionID: string, messageID: string): boolean;
+  /** 这条 message 是否已经有精确结算行：重复的 step.ended 不再结算其他行。 */
+  hasExactStep(sessionID: string, messageID: string): boolean;
   /** 没有本地 pending 时，按 session 找回最近一条无 messageID 的 streaming 主步骤。 */
   findStreamingStep(sessionID: string, kind: string, since: number): { id: number; ts: number } | null;
   insertTool(row: ToolRow): void;
@@ -224,7 +227,52 @@ export function openDb(dbPath: string): BudgetDb {
     }
   }
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_event ON usage_snapshots(event_id);
-    CREATE INDEX IF NOT EXISTS idx_steps_collector ON steps(collector_run_id, status);`);
+    CREATE INDEX IF NOT EXISTS idx_steps_collector ON steps(collector_run_id, status);
+    -- 时间窗查询用 ts；按 message 认领用 (session_id, message_id)。
+    CREATE INDEX IF NOT EXISTS idx_steps_ts ON steps(ts);
+    CREATE INDEX IF NOT EXISTS idx_steps_message ON steps(session_id, message_id);
+    CREATE INDEX IF NOT EXISTS idx_tool_calls_ts ON tool_calls(ts);
+    -- 旧索引只服务 session 过滤，但查询层不按 session 查；换成 ts 索引省空间。
+    DROP INDEX IF EXISTS idx_tools_session;`);
+
+  // 旧 event_samples 每个 collector run 写一遍，迁移成全局按 type 一行。
+  const hasOldSamples = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='event_samples'")
+    .get();
+  if (hasOldSamples) {
+    const rows = db
+      .prepare(
+        `SELECT type, collector_run_id, first_seen_at, sample
+         FROM event_samples ORDER BY first_seen_at ASC`,
+      )
+      .all();
+    if (rows.length > 0) {
+      const migrate = db.prepare(`INSERT INTO event_shapes
+        (type, collector_run_id, first_seen_at, last_seen_at, sample)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(type) DO UPDATE SET last_seen_at=excluded.last_seen_at,
+          sample=CASE WHEN event_shapes.sample=excluded.sample
+            THEN event_shapes.sample ELSE excluded.sample END`);
+      for (const row of rows) {
+        migrate.run(
+          row.type,
+          row.collector_run_id,
+          Number(row.first_seen_at),
+          Number(row.first_seen_at),
+          row.sample,
+        );
+      }
+    }
+    db.exec("DROP TABLE event_samples");
+    // 一次性回收旧表占用的页面；失败只影响磁盘占用，不影响记录。
+    if (dbPath !== ":memory:") {
+      try {
+        db.exec("VACUUM");
+      } catch {
+        /* 其他连接持有事务时跳过，页面会在后续写入中复用。 */
+      }
+    }
+  }
 
   const insertStepStmt = db.prepare(`
     INSERT INTO steps (ts, session_id, agent, provider, model, kind, ttft_ms, total_ms,
@@ -353,6 +401,10 @@ export function openDb(dbPath: string): BudgetDb {
       return !!db.prepare(`SELECT 1 FROM steps
         WHERE session_id=? AND message_id=? AND capture_version>=3 LIMIT 1`).get(sessionID, messageID);
     },
+    hasExactStep(sessionID, messageID) {
+      return !!db.prepare(`SELECT 1 FROM steps
+        WHERE session_id=? AND message_id=? AND quality='exact' LIMIT 1`).get(sessionID, messageID);
+    },
     findStreamingStep(sessionID, kind, since) {
       // 只认还没关联 message 的行；已被重载回收的行同样可以接管。
       const row = db.prepare(`SELECT id, ts FROM steps
@@ -429,8 +481,15 @@ export function openDb(dbPath: string): BudgetDb {
       return found ? "ambiguous" : "missing";
     },
     recordEventSample(collectorRunId, type, now, sample) {
-      db.prepare(`INSERT OR IGNORE INTO event_samples (type, collector_run_id, first_seen_at, sample)
-        VALUES (?, ?, ?, ?)`).run(type, collectorRunId, now, sample);
+      // 每种事件全局只留一行：多个实例/多次重载不会各写一份；形状变化时覆盖旧样本。
+      db.prepare(`INSERT INTO event_shapes (type, collector_run_id, first_seen_at, last_seen_at, sample)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(type) DO UPDATE SET
+          last_seen_at=excluded.last_seen_at,
+          sample=CASE WHEN event_shapes.sample=excluded.sample
+            THEN event_shapes.sample ELSE excluded.sample END`).run(
+        type, collectorRunId, now, now, sample,
+      );
     },
     updateStepExact(id, patch) {
       const result = db.prepare(`UPDATE steps SET model_ms=@model_ms,

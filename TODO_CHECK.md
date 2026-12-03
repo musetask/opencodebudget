@@ -72,9 +72,9 @@ sqlite3 -readonly PATH_TO_BUDGET_DB "SELECT kind,quality,status,completion_sourc
   （默认 10 分钟）内以 `session_quiet` 完成，`streaming` 只剩真正在途的请求；
   结算时间应接近最后活跃时刻而不是巡检时刻。若有长工具轮次被提前收尾，
   统计 `session_quiet` 行的 `step_interval_ms` 与下一步间隔的关系评估阈值。
-- [ ] **idle 信号是否存在**（11-15 补丁后）：查 `event_samples` 表确认
+- [ ] **idle 信号是否存在**（11-15 补丁后）：查 `event_shapes` 表确认
   `session.idle`、`session.status` 是否真的投递到插件、形状是什么：
-  `SELECT type,first_seen_at,sample FROM event_samples WHERE type LIKE 'session%'`。
+  `SELECT type,first_seen_at,sample FROM event_shapes WHERE type LIKE 'session%'`。
   若存在且形状与处理代码匹配但 `session_idle` 完成仍为 0，则是处理逻辑问题；
   若不存在，则精确结算需要换信号源，静默收尾继续兜底。
 
@@ -103,7 +103,7 @@ sqlite3 -readonly PATH_TO_BUDGET_DB "SELECT kind,quality,status,completion_sourc
 - 新版实例数、活跃/失联/停止数，是否发生过重载或正常退出。
 - 分类型新增 step 数、完成数、悬挂数、回收来源和最老悬挂年龄。
 - 去重与乱序计数的本轮增量、无事件 ID 快照占比。
-- `session_quiet` 完成占比与平均结算时刻偏差；`event_samples` 里 idle 类
+- `session_quiet` 完成占比与平均结算时刻偏差；`event_shapes` 里 idle 类
   事件是否出现。
 - 三类指标的样本数与覆盖率，以及 primary 步骤间隔 p50/p90。
 - 是否还有旧版采集器、异常日志或明显资源开销。

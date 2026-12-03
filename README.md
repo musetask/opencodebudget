@@ -91,9 +91,12 @@ plan 阶段由插件直接注入粗档位，不用调工具；执行中模型可
 - 阈值远大于最长工具执行（历史 subagent p90 约 6 分钟），活跃流不会因时长被
   误杀；超过 10 分钟完全无事件的慢工具轮次会被提前收尾，属已知取舍，
   `completion_source='session_quiet'` 可审计。
-- 每种事件类型首次到达时写入 `event_samples` 表（结构样本，长字符串只记
+- 每种事件类型首次到达时写入 `event_shapes` 表（结构样本，长字符串只记
   长度，不含正文），并在日志打一行 first-seen。用它可以确认 idle 信号是否
   真的投递到插件、以及真实事件形状，为第二版精确结算提供依据。
+- `event_shapes` 以 `type` 为主键，全局只保留一行；旧 `event_samples` 按
+  `(type, collector_run_id)` 每个采集实例写一遍，热重载几次就会把库撑大，
+  启动时会自动迁移并把旧表删除。
 
 ### title 收尾（第一版补丁）
 
@@ -249,3 +252,24 @@ step，不把缺失数据当作 0 毫秒或 0 token。健康统计只覆盖 `cap
 按 `kind`、`status`、`completion_source` 输出 `capture_version>=2` 的计数，
 并受同一时间窗限制。`completion_source` 为 `NULL`（或空串）时记为
 `unknown`；旧库缺少该列时输出 `sources absent`，不会把“列不存在”报成 0。
+
+### 去重、索引与存储收敛
+
+三天实跑暴露的问题与对应修复：
+
+- **多实例重复采集**：热重载会让同一 location 同时存在多个采集实例，同一
+  `usage` 事件被重复投递。现在同一进程内先按 `(dbPath, event_id)` 判断是否
+  已由其他实例写入，已写过就直接跳过；同一实例的重复仍交给数据库计数，
+  `duplicate_events` 继续作为采集健康指标。
+- **重复 `step.ended` 污染**：同一 `assistantMessageID` 的重试行会被重复结算
+  成多条 `exact`。`settleEnded` 在结算前检查该 message 是否已有 `exact` 行，
+  有则直接忽略，保证一个 message 只结算一次。
+- **事件形状样本膨胀**：`event_samples` 改为 `event_shapes(type PRIMARY KEY)`，
+  每种事件全局一行，形状变化时覆盖样本，不再按采集实例重复写。
+- **时间窗索引**：新增 `steps(ts)`、`tool_calls(ts)`、`steps(session_id, message_id)`
+  索引；`--since/--until` 由全表扫描变为范围扫描。旧的 `idx_tools_session`
+  没有调用方，已删除。
+- **活跃工具期间的静默收尾**：`sweepQuiet` 发现该 session 有未结束工具
+  （且工具年龄小于 `stateTtlMs`）时暂缓 `session_quiet`，避免长 `question`
+  或权限等待被按 10 分钟静默提前结算；超过 `stateTtlMs` 的陈旧工具视为失联，
+  仍允许收尾。

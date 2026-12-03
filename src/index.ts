@@ -83,6 +83,29 @@ function pickTokens(event: unknown): {
   return out;
 }
 
+// 同一进程里多个采集实例（热重载 / 多 location）会收到同一条 usage 事件。
+// 已由别的实例写入的快照直接跳过，避免重复事务；同一个实例的重复仍交给数据库
+// 计数（duplicate_events 是采集健康指标，不在这里吞掉）。键带 dbPath，避免不同
+// 账本/测试库互相干扰。
+const usageSeen = new Map<string, { runId: string; at: number }>();
+const USAGE_SEEN_TTL = 10 * 60 * 1000;
+function usageSeenByOther(key: string, runId: string, now: number): boolean {
+  const hit = usageSeen.get(key);
+  if (!hit) return false;
+  if (now - hit.at >= USAGE_SEEN_TTL) {
+    usageSeen.delete(key);
+    return false;
+  }
+  return hit.runId !== runId;
+}
+function rememberUsage(key: string, runId: string, now: number): void {
+  usageSeen.set(key, { runId, at: now });
+  if (usageSeen.size <= 5000) return;
+  for (const [k, v] of usageSeen) {
+    if (now - v.at >= USAGE_SEEN_TTL) usageSeen.delete(k);
+  }
+}
+
 export default Plugin.define({
   id: "opencode-budget-recorder",
   async setup(ctx) {
@@ -91,12 +114,14 @@ export default Plugin.define({
     const clock = typeof opts.clock === "function" ? (opts.clock as () => number) : Date.now;
     const now = () => clock();
     let db: BudgetDb | null = null;
+    let dbKey = "";
     try {
       const dbPath = resolveDbPath(
         (ctx.options as Record<string, unknown>)?.dbPath as
           | string
           | undefined,
       );
+      dbKey = dbPath;
       db = openDb(dbPath);
     } catch (err) {
       console.error("[budget-recorder] open db failed, disabled:", err);
@@ -202,6 +227,9 @@ export default Plugin.define({
       exact?: ExactStep,
     ) => {
       if (!db) return;
+      // 重复投递的 step.ended 或同一 message 的多条重试行：只结算一次。
+      // 否则第二次 ended 会顺着 findStepByMessage 把同一 message 的其他行也改成 exact。
+      if (db.hasExactStep(sessionID, messageID)) return;
       const data = eventData(e);
       if (!data) return;
       const ended = typeof e.created === "number" ? e.created : now();
@@ -380,6 +408,16 @@ export default Plugin.define({
         if (quietMs <= 0) continue;
         const last = lastSeen.get(p.sessionID);
         if (last == null || t - last < quietMs) continue;
+        // 长 shell / question / 权限等待期间可能一条事件都没有，不能只凭 lastSeen
+        // 就判会话静默。工具在 stateTtlMs 内视为仍活跃；超过则视为失联，允许收尾。
+        let activeTool = false;
+        for (const tool of pendingTools.values()) {
+          if (tool.sessionID === p.sessionID && t - tool.t0 < stateTtlMs) {
+            activeTool = true;
+            break;
+          }
+        }
+        if (activeTool) continue;
         finalize(p, Math.max(last, p.t0), "session_quiet");
       }
       // 按 session 最近活动回收孤立状态，不按单个工具/step 的年龄回收，
@@ -611,8 +649,15 @@ export default Plugin.define({
             touch((event as Record<string, any>)?.data?.sessionID);
             const t = pickTokens(event);
             if (t.sessionID && t.done && t.created != null) {
-              db.insertUsageSnapshot({
-                event_id: typeof (event as any).id === "string" ? (event as any).id : null,
+              const eventId = typeof (event as any).id === "string" ? (event as any).id : null;
+              const seenKey = eventId ? `${dbKey}:${eventId}` : null;
+              // 另一实例已经写过这条快照：跳过重复事务，只保留本实例的活跃时刻。
+              if (seenKey && usageSeenByOther(seenKey, runId, now())) {
+                sweepQuiet();
+                return;
+              }
+              const result = db.insertUsageSnapshot({
+                event_id: eventId,
                 collector_run_id: runId,
                 session_id: t.sessionID,
                 created: t.created,
@@ -622,6 +667,7 @@ export default Plugin.define({
                 cache_read: t.cacheRead,
                 cache_write: t.cacheWrite,
               });
+              if (seenKey && result !== "duplicate") rememberUsage(seenKey, runId, now());
               sweepQuiet();
               return;
             }

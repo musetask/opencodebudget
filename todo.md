@@ -2,6 +2,20 @@
 
 本清单承接第一优先级改动：title 失败原因、插件内存状态清理和查询时间窗口已经完成。
 
+## 已完成：P0/P1 去重与存储收敛
+
+- [x] **多实例重复 usage 去重**：同进程内按 `(dbPath, event_id)` 跳过已被其他
+      实例写入的快照，减少重复事务；同实例重复仍计入 `duplicate_events`。
+- [x] **step 结算幂等**：`settleEnded` 发现该 `messageID` 已有 `exact` 行时直接
+      忽略，重复 `step.ended` 不再把同一 message 的其他行也改成 exact。
+- [x] **事件形状样本收敛**：`event_samples` 迁移为 `event_shapes(type PRIMARY KEY)`，
+      每种事件全局一行；旧表迁移后删除并回收空间。
+- [x] **时间字段索引**：新增 `steps(ts)`、`tool_calls(ts)`、
+      `steps(session_id, message_id)`；删除无调用方的 `idx_tools_session`。
+      用 `EXPLAIN QUERY PLAN` 确认时间窗走范围扫描。
+- [x] **避免活跃工具触发 session 静默收尾**：`sweepQuiet` 识别该 session 是否有
+      未结束工具，工具在 `stateTtlMs` 内时暂缓结算；补了回归测试。
+
 ## 第二优先级：运行可靠性与诊断
 
 - [ ] **补齐工具调用异常收尾**
@@ -9,16 +23,6 @@
   - 超过合理阈值后标记为 `incomplete`，记录明确的
     `completion_source=tool_timeout`，不要伪造 `duration_ms`。
   - 统计并暴露 before/after 不匹配数量。
-
-- [ ] **避免活跃工具触发 session 静默收尾**
-  - `session_quiet` 检查时识别该 session 是否仍有未结束工具。
-  - 有活跃工具时延长静默阈值，或暂缓该 session 的静默结算。
-  - 覆盖长时间 shell、浏览器操作和权限等待场景的回归测试。
-
-- [ ] **增加时间字段索引**
-  - 为 `steps(ts)` 增加索引。
-  - 为 `tool_calls(ts)` 增加索引。
-  - 使用真实账本或测试数据确认 `--since/--until` 查询使用索引，避免全表扫描。
 
 - [ ] **细分采集器停止原因**
   - 区分正常插件卸载、事件流结束、租约失效和数据库错误。
@@ -28,7 +32,7 @@
 ## 第三优先级：长期运行维护与数据治理
 
 - [ ] **增加数据库保留策略**
-  - 为 steps、tool_calls、usage_snapshots、event_samples 和 collector_runs 定义
+  - 为 steps、tool_calls、usage_snapshots、event_shapes 和 collector_runs 定义
     可配置的保留期限。
   - 默认只清理明确过期的数据，不回写、不修改历史质量字段。
   - 清理前提供 dry-run 或数量预览，避免误删账本。
@@ -38,7 +42,7 @@
   - 在安全时机执行 checkpoint，避免影响插件主流程。
   - 对 checkpoint 失败只记录诊断信息，不阻塞事件处理。
 
-- [ ] **进一步脱敏 event_samples**
+- [ ] **进一步脱敏 event_shapes**
   - 默认只记录事件字段名、类型和长度，不保留 session ID、message ID 等可关联标识。
   - 对 provider、model 等必要诊断字段采用稳定脱敏值。
   - 保留事件结构版本，便于比较 OpenCode 事件形状变化。

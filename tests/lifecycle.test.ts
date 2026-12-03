@@ -147,6 +147,7 @@ it("真实 hook 流中 usage 重复不结算 step，token 不倒灌，清理能�
 /** 在指定库上起一个插件实例（模拟一次加载；同一进程内可起多个代表重载前后）。 */
 function connect(t: import("node:test").TestContext, dbPath: string, options: Record<string, unknown>) {
   const hooks = new Map<string, (event: any) => void>();
+  const toolHooks = new Map<string, (event: any) => void>();
   let deliver: ((result: IteratorResult<any>) => void) | undefined;
   const previous = process.env.OPENCODE_BUDGET_DB;
   process.env.OPENCODE_BUDGET_DB = dbPath;
@@ -154,7 +155,7 @@ function connect(t: import("node:test").TestContext, dbPath: string, options: Re
     options,
     location: { project: { canonical: null }, directory: process.cwd() },
     session: { hook: async (name: string, hook: (event: any) => void) => { hooks.set(name, hook); } },
-    tool: { hook: async () => {} },
+    tool: { hook: async (name: string, hook: (event: any) => void) => { toolHooks.set(name, hook); } },
     event: { subscribe: ({ signal }: { signal: AbortSignal }) => ({
       [Symbol.asyncIterator]() { return this; },
       next() { return new Promise<IteratorResult<any>>(resolve => {
@@ -166,7 +167,7 @@ function connect(t: import("node:test").TestContext, dbPath: string, options: Re
   } as any);
   if (previous === undefined) delete process.env.OPENCODE_BUDGET_DB;
   else process.env.OPENCODE_BUDGET_DB = previous;
-  return { hooks, promise, get deliver() { return deliver; } };
+  return { hooks, toolHooks, promise, get deliver() { return deliver; } };
 }
 
 function harness(t: import("node:test").TestContext, options: Record<string, unknown>) {
@@ -175,6 +176,7 @@ function harness(t: import("node:test").TestContext, options: Record<string, unk
   return {
     ...state,
     hooks: conn.hooks,
+    toolHooks: conn.toolHooks,
     promise: conn.promise,
     get deliver() { return conn.deliver; },
   };
@@ -216,7 +218,7 @@ it("会话静默超阈值按最后活跃时刻收尾；活跃会话不受影响"
   assert.equal(live?.status, "streaming", "活跃会话不被静默收尾");
 });
 
-it("事件形状样本按 (type,collector) 去重记录，长字符串只记长度", async t => {
+it("事件形状样本全局按 type 去重，长字符串只记长度", async t => {
   const h = harness(t, {});
   const { raw } = h;
   const cleanup = await h.promise;
@@ -231,11 +233,57 @@ it("事件形状样本按 (type,collector) 去重记录，长字符串只记长�
     data: { sessionID: "s", tokens: { input: 1 }, text: "x".repeat(500) } };
   await send(event);
   await send({ ...event, id: "e2" });
-  const rows = raw.prepare("SELECT type, sample FROM event_samples").all();
-  assert.equal(rows.length, 1, "同类型同实例只记一次");
+  const rows = raw.prepare("SELECT type, first_seen_at, last_seen_at, sample FROM event_shapes").all();
+  assert.equal(rows.length, 1, "同类型只记一条，不按实例重复");
+  assert.equal(rows[0].last_seen_at, rows[0].first_seen_at, "同实例第二次到达不再写库");
   const sample = JSON.parse(rows[0].sample as string);
   assert.equal(sample.type, "session.usage.updated");
   assert.equal(sample.data.text, "<len:500>", "长字符串不落库");
+});
+
+it("多个采集实例只保留一份事件形状样本", async t => {
+  const { path, raw } = fixture(t);
+  const a = connect(t, path, {});
+  const b = connect(t, path, {});
+  const cleanupA = await a.promise;
+  const cleanupB = await b.promise;
+  t.after(() => { cleanupA?.(); cleanupB?.(); });
+  const send = async (deliver: ((result: IteratorResult<any>) => void) | undefined, id: string, text: string) => {
+    assert.ok(deliver);
+    deliver({ done: false, value: { type: "session.usage.updated", id, created: 1,
+      data: { sessionID: "s", tokens: { input: 1 }, text } } });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await send(a.deliver, "a1", "first");
+  await send(b.deliver, "b1", "second");
+  const rows = raw.prepare("SELECT type, collector_run_id, sample FROM event_shapes").all();
+  assert.equal(rows.length, 1, "两个实例只写一行");
+  assert.equal(JSON.parse(rows[0].sample as string).data.text, "second", "后到的形状覆盖旧样本");
+});
+
+it("多个实例收到同一条 usage 快照只写一次，同一实例重复仍计数", async t => {
+  const { path, raw } = fixture(t);
+  const a = connect(t, path, {});
+  const b = connect(t, path, {});
+  const cleanupA = await a.promise;
+  const cleanupB = await b.promise;
+  t.after(() => { cleanupA?.(); cleanupB?.(); });
+  const send = async (deliver: ((result: IteratorResult<any>) => void) | undefined) => {
+    assert.ok(deliver);
+    deliver({ done: false, value: { type: "session.usage.updated", id: "u-shared", created: 1,
+      data: { sessionID: "s", tokens: { input: 5, output: 1 } } } });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await send(a.deliver);
+  await send(b.deliver); // 另一实例已写过：直接跳过
+  assert.equal(
+    raw.prepare("SELECT COUNT(*) n FROM usage_snapshots WHERE event_id='u-shared'").get()?.n, 1);
+  assert.equal(
+    raw.prepare("SELECT SUM(duplicate_events) d FROM collector_runs").get()?.d, 0,
+    "跨实例跳过不记为重复投递");
+  await send(a.deliver); // 同一实例再收到：仍交给数据库计数
+  assert.equal(
+    raw.prepare("SELECT SUM(duplicate_events) d FROM collector_runs").get()?.d, 1);
 });
 
 it("session.step.* 通过 assistantMessageID 精确结算模型耗时与单步 token", async t => {
@@ -481,6 +529,77 @@ it("重载后新实例收到 step.started，按 session 找回旧实例的 strea
   const linked = raw.prepare("SELECT message_id, model_start_at FROM steps WHERE id=?").get(seeded?.id);
   assert.equal(linked?.message_id, "msg-orphan");
   assert.equal(linked?.model_start_at, started);
+});
+
+it("重复的 step.ended 只结算一行，不把同一 message 的其他行也改成 exact", async t => {
+  const h = harness(t, {});
+  const { hooks, raw } = h;
+  const cleanup = await h.promise;
+  t.after(() => cleanup?.());
+  const send = async (event: any) => {
+    const deliver = h.deliver;
+    assert.ok(deliver);
+    deliver({ done: false, value: event });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const request = { sessionID: "dup-ended", agent: "build",
+    model: { id: "m", providerID: "p" }, options: {}, kind: "primary" };
+  const begin = () => {
+    hooks.get("context")!(request);
+    hooks.get("http.request")!(request);
+    hooks.get("http.response")!(request);
+  };
+  const base = Date.now();
+  const started = (id: string, at: number) => ({
+    type: "session.step.started", id, created: at,
+    data: { sessionID: request.sessionID, assistantMessageID: "msg-dup-ended", started: at },
+  });
+  const ended = (id: string, at: number) => ({
+    type: "session.step.ended", id, created: at,
+    data: { sessionID: request.sessionID, assistantMessageID: "msg-dup-ended",
+      tokens: { input: 10, output: 2 } },
+  });
+  begin();
+  await send(started("s1", base));
+  begin(); // 第二条重试行：上一条按 context_boundary 结算成 bounded
+  await send(started("s2", base + 20));
+  await send(ended("e1", base + 100));
+  await send(ended("e2", base + 200)); // 重复 ended
+  const rows = raw.prepare(`SELECT id, quality, status FROM steps
+    WHERE session_id='dup-ended' AND message_id='msg-dup-ended' ORDER BY id`).all();
+  assert.ok(rows.length >= 2, "两条重实行都关联到同一 message");
+  assert.equal(rows.filter(r => r.quality === "exact").length, 1, "只允许一条 exact");
+});
+
+it("有未结束的工具时不按会话静默提前收尾", async t => {
+  let fakeNow = 9_000_000;
+  const h = harness(t, { quietMs: 10_000, clock: () => fakeNow });
+  const { hooks, toolHooks, raw } = h;
+  const cleanup = await h.promise;
+  t.after(() => cleanup?.());
+  const send = async (event: any) => {
+    const deliver = h.deliver;
+    assert.ok(deliver);
+    deliver({ done: false, value: event });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const request = { sessionID: "tool-quiet", agent: "build",
+    model: { id: "m", providerID: "p" }, options: {}, kind: "primary" };
+  hooks.get("context")!(request);
+  hooks.get("http.request")!(request);
+  hooks.get("http.response")!(request);
+  toolHooks.get("execute.before")!({ sessionID: "tool-quiet", id: "call-1", tool: "question", input: {} });
+  fakeNow += 11_000; // 已超过 quietMs，但工具仍在等待
+  await send({ type: "session.usage.updated", id: "q1", created: fakeNow,
+    data: { sessionID: "other", tokens: { input: 1, output: 1 } } });
+  const during = raw.prepare("SELECT status FROM steps WHERE session_id='tool-quiet'").get();
+  assert.equal(during?.status, "streaming", "活跃工具期间不静默收尾");
+  fakeNow += 700_000; // 工具超过 stateTtl，视为失联，允许收尾
+  await send({ type: "session.usage.updated", id: "q2", created: fakeNow,
+    data: { sessionID: "other", tokens: { input: 2, output: 1 } } });
+  const after = raw.prepare("SELECT status, completion_source FROM steps WHERE session_id='tool-quiet'").get();
+  assert.equal(after?.status, "completed");
+  assert.equal(after?.completion_source, "session_quiet");
 });
 
 it("同一条 step.started 被多个实例收到时只认领一次", async t => {
