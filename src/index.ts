@@ -23,12 +23,6 @@ interface PendingRequest {
   cancelTitleBody?: () => void;
 }
 
-interface PendingTool {
-  sessionID: string;
-  t0: number;
-  inputChars: number;
-}
-
 interface ExactStep {
   sessionID: string;
   messageID: string;
@@ -140,6 +134,12 @@ export default Plugin.define({
       typeof opts.titleTimeoutMs === "number" && Number.isFinite(opts.titleTimeoutMs)
         ? opts.titleTimeoutMs
         : 2 * 60 * 1000;
+    // 只有 before、没有 after 的工具在超过这个时长后标记 incomplete/tool_timeout。
+    // 不能拿它当 duration：真实结束时间未知。
+    const toolTimeoutMs =
+      typeof opts.toolTimeoutMs === "number" && Number.isFinite(opts.toolTimeoutMs)
+        ? opts.toolTimeoutMs
+        : 30 * 60 * 1000;
     const stateTtlMs = Math.max(leaseMs, quietMs, titleTimeoutMs) * 2;
     db.startCollector(runId, machine, now());
     db.reapCollectors(machine, now(), leaseMs);
@@ -150,7 +150,6 @@ export default Plugin.define({
     // pending 按 session + kind 分开，避免 title/primary 互相错配。
     const pending = new Map<string, PendingRequest>();
     const exactSteps = new Map<string, ExactStep>();
-    const pendingTools = new Map<string, PendingTool>();
     // 每个 session 最近一次收到任何事件的时间：静默收尾的依据。任何事件
     // （usage/message/status/工具/context）都算活跃，长流不会因时长被误杀。
     const lastSeen = new Map<string, number>();
@@ -409,15 +408,8 @@ export default Plugin.define({
         const last = lastSeen.get(p.sessionID);
         if (last == null || t - last < quietMs) continue;
         // 长 shell / question / 权限等待期间可能一条事件都没有，不能只凭 lastSeen
-        // 就判会话静默。工具在 stateTtlMs 内视为仍活跃；超过则视为失联，允许收尾。
-        let activeTool = false;
-        for (const tool of pendingTools.values()) {
-          if (tool.sessionID === p.sessionID && t - tool.t0 < stateTtlMs) {
-            activeTool = true;
-            break;
-          }
-        }
-        if (activeTool) continue;
+        // 就判会话静默。工具超时前视为仍活跃；超时后由 reapTools 回收，不再阻塞。
+        if (db.hasRunningTool(p.sessionID, t - toolTimeoutMs)) continue;
         finalize(p, Math.max(last, p.t0), "session_quiet");
       }
       // 按 session 最近活动回收孤立状态，不按单个工具/step 的年龄回收，
@@ -431,9 +423,6 @@ export default Plugin.define({
       }
       for (const [k, exact] of exactSteps) {
         if (expired(exact.sessionID, exact.started)) exactSteps.delete(k);
-      }
-      for (const [k, tool] of pendingTools) {
-        if (expired(tool.sessionID, tool.t0)) pendingTools.delete(k);
       }
       const pendingSessions = new Set([...pending.values()].map(p => p.sessionID));
       for (const [sessionID, seen] of lastSeen) {
@@ -590,11 +579,23 @@ export default Plugin.define({
     // --- 工具：before/after 配对算耗时 ---
     await ctx.tool.hook("execute.before", (event: any) => {
       safe(() => {
+        if (!db) return;
         touch(event.sessionID);
-        pendingTools.set(`${event.sessionID}:${event.id}`, {
-          sessionID: event.sessionID,
-          t0: now(),
-          inputChars: safeChars(event.input),
+        // 先落 running 行：after 缺失或实例重载时，巡检仍能把它标成
+        // incomplete/tool_timeout，而不是让这次工具调用凭空消失。
+        db.startTool({
+          ts: now(),
+          session_id: event.sessionID,
+          agent: event.agent ?? "unknown",
+          tool: event.tool,
+          call_id: String(event.id ?? ""),
+          duration_ms: null,
+          status: "running",
+          input_chars: safeChars(event.input),
+          output_chars: null,
+          machine,
+          completion_source: null,
+          collector_run_id: runId,
         });
       });
     });
@@ -603,24 +604,34 @@ export default Plugin.define({
       safe(() => {
         if (!db) return;
         touch(event.sessionID);
-        const k = `${event.sessionID}:${event.id}`;
-        const start = pendingTools.get(k);
-        pendingTools.delete(k);
-        const duration = start ? now() - start.t0 : null;
+        const callID = String(event.id ?? "");
+        const outputChars = safeChars(
+          (event as { result?: unknown }).result ??
+            (event as { error?: unknown }).error,
+        );
+        const finished = db.finishTool({
+          session_id: event.sessionID,
+          call_id: callID,
+          machine,
+          now: now(),
+          status: event.status ?? "completed",
+          output_chars: outputChars,
+        });
+        if (finished) return;
+        // before 缺失（插件热加载在工具执行中途）：只落可审计的完成行，不猜耗时。
         db.insertTool({
-          ts: start?.t0 ?? now(),
+          ts: now(),
           session_id: event.sessionID,
           agent: event.agent ?? "unknown",
           tool: event.tool,
-          call_id: String(event.id ?? ""),
-          duration_ms: duration,
-          status: event.status,
-          input_chars: start?.inputChars ?? safeChars(event.input),
-          output_chars: safeChars(
-            (event as { result?: unknown }).result ??
-              (event as { error?: unknown }).error,
-          ),
+          call_id: callID,
+          duration_ms: null,
+          status: event.status ?? "completed",
+          input_chars: safeChars(event.input),
+          output_chars: outputChars,
           machine,
+          completion_source: "after_only",
+          collector_run_id: runId,
         });
       });
     });
@@ -632,7 +643,6 @@ export default Plugin.define({
       for (const p of pending.values()) p.cancelTitleBody?.();
       pending.clear();
       exactSteps.clear();
-      pendingTools.clear();
       lastSeen.clear();
       titleSeen.clear();
     };
@@ -697,7 +707,7 @@ export default Plugin.define({
           console.error("[budget-recorder] event loop ended:", err);
         }
       } finally {
-        safe(() => db?.stopCollector(runId, now()));
+        safe(() => db?.stopCollector(runId, now(), "event_stream_end"));
         active = false;
         clearInterval(timeout);
         clearState();
@@ -706,33 +716,48 @@ export default Plugin.define({
 
     timeout = setInterval(() => {
       safe(() => {
+        if (!db) return;
         const t = now();
         // 活跃实例的慢请求不按 step 年龄超时。租约失效后拒绝旧实例继续结算。
-        if (!db?.heartbeatCollector(runId, t)) {
+        let alive = false;
+        try {
+          alive = db?.heartbeatCollector(runId, t) ?? false;
+        } catch (err) {
+          console.error("[budget-recorder] heartbeat failed:", err);
+          try { db?.stopCollector(runId, t, "db_error"); } catch { /* 尽力记录 */ }
+          clearState();
+          active = false;
+          controller.abort();
+          return;
+        }
+        if (!alive) {
+          // 实例已被回收（通常来自下一次启动的 reap）：记录 lease_lost 后停止。
+          db?.stopCollector(runId, t, "lease_lost");
           clearState();
           active = false;
           controller.abort();
           return;
         }
         db.reapCollectors(machine, t, leaseMs);
+        db.reapTools(machine, t, toolTimeoutMs, "tool_timeout");
         sweepQuiet();
       });
     }, 60 * 1000);
     timeout.unref();
 
     return () => {
+      // 先写停止原因再 abort：事件流的 finally 也会尝试停止，先到者保留原因。
       active = false;
-      controller.abort();
       clearInterval(timeout);
-      clearState();
       try {
-        db?.stopCollector(runId, now());
+        db?.stopCollector(runId, now(), "plugin_unload");
       } catch (err) {
         console.error("[budget-recorder] stop collector failed:", err);
-      } finally {
-        try { db?.close(); } catch { /* 忽略关闭错误 */ }
-        db = null;
       }
+      controller.abort();
+      clearState();
+      try { db?.close(); } catch { /* 忽略关闭错误 */ }
+      db = null;
     };
   },
 });

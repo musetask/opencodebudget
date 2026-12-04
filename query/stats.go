@@ -504,3 +504,104 @@ func collectorStats(db *sql.DB, w timeWindow) (collectorSummary, bool, error) {
 	s.lastHeartbeat = last
 	return s, true, nil
 }
+
+// toolHealth 汇总工具记录。老库没有 completion_source 时，timeout/after_only
+// 保持 0，调用方仍能看 total/completed/running/incomplete。
+type toolHealth struct {
+	total      int
+	completed  int
+	running    int
+	incomplete int
+	other      int
+	timeout    int
+	afterOnly  int
+}
+
+func loadToolHealth(db *sql.DB, w timeWindow) (toolHealth, bool, error) {
+	cols, err := tableColumns(db, "tool_calls")
+	if err != nil || !cols["ts"] {
+		return toolHealth{}, false, err
+	}
+	var h toolHealth
+	count := func(extra string) (int, error) {
+		return countRows(db, "tool_calls", w, extra)
+	}
+	if h.total, err = count(""); err != nil {
+		return h, true, err
+	}
+	if h.completed, err = count(`status='completed'`); err != nil {
+		return h, true, err
+	}
+	if h.running, err = count(`status='running'`); err != nil {
+		return h, true, err
+	}
+	if h.incomplete, err = count(`status='incomplete'`); err != nil {
+		return h, true, err
+	}
+	// error/cancelled 等既非完成也非在途/未完成的行单列，避免 total 对不上。
+	h.other = h.total - h.completed - h.running - h.incomplete
+	if h.other < 0 {
+		h.other = 0
+	}
+	if cols["completion_source"] {
+		if h.timeout, err = count(`status='incomplete' AND completion_source='tool_timeout'`); err != nil {
+			return h, true, err
+		}
+		if h.afterOnly, err = count(`completion_source='after_only'`); err != nil {
+			return h, true, err
+		}
+	}
+	return h, true, nil
+}
+
+// collectorStopCount 是 stats --sources 的一行：某个停止原因对应的实例数。
+type collectorStopCount struct {
+	Reason string
+	N      int
+}
+
+// countCollectorStops 按 stop_reason 汇总采集实例。窗口沿用 collectorStats 的
+// “生命周期与窗口有交集”口径；旧库缺少 stop_reason 时返回 ok=false。
+func countCollectorStops(db *sql.DB, w timeWindow) ([]collectorStopCount, bool, error) {
+	ok, err := tableExists(db, "collector_runs")
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	cols, err := tableColumns(db, "collector_runs")
+	if err != nil {
+		return nil, false, err
+	}
+	if !cols["stop_reason"] {
+		return nil, false, nil
+	}
+	query := `SELECT COALESCE(NULLIF(stop_reason,''),'unknown'), COUNT(*)
+		FROM collector_runs`
+	var args []any
+	var conds []string
+	if w.hasUntil {
+		conds = append(conds, "started_at < ?")
+		args = append(args, w.until)
+	}
+	if w.hasSince {
+		conds = append(conds, "(stopped_at IS NULL OR stopped_at > ?)")
+		args = append(args, w.since)
+	}
+	if len(conds) > 0 {
+		query += " WHERE " + strings.Join(conds, " AND ")
+	}
+	query += ` GROUP BY 1 ORDER BY COUNT(*) DESC, 1`
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return nil, true, err
+	}
+	defer rows.Close()
+	var out []collectorStopCount
+	for rows.Next() {
+		var c collectorStopCount
+		if err := rows.Scan(&c.Reason, &c.N); err != nil {
+			return nil, true, err
+		}
+		out = append(out, c)
+	}
+	return out, true, rows.Err()
+}

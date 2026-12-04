@@ -18,14 +18,16 @@ type healthCaps struct {
 	CollectorRunID bool
 	CompletionSrc  bool
 	CollectorRuns  bool
+	StopReason     bool
 }
 
 // healthGroup 是一个 kind 或 collector+kind 分组。所有 *_rate 的分母都是
 // 该分组的全部 steps（g.N），包括未完成和旧版本行。
 type healthGroup struct {
-	Collector string
-	Kind      string
-	Heartbeat string
+	Collector  string
+	Kind       string
+	Heartbeat  string
+	StopReason string
 
 	N                  int
 	Completed          int
@@ -45,7 +47,8 @@ type healthGroup struct {
 
 // collectorHeartbeat 是 collector_runs 里与健康输出相关的心跳信息。
 type collectorHeartbeat struct {
-	state string
+	state      string
+	stopReason string
 }
 
 func healthGroupBy(groupBy string) (string, error) {
@@ -157,6 +160,7 @@ func loadHealth(db *sql.DB, groupBy string, nowMs int64, w timeWindow) ([]health
 				Collector:            collectorLabel,
 				Kind:                 kind,
 				Heartbeat:            "unknown",
+				StopReason:           "unknown",
 				OldestStreamingAgeMs: -1,
 			}
 			groups[key] = g
@@ -247,12 +251,20 @@ func loadHealth(db *sql.DB, groupBy string, nowMs int64, w timeWindow) ([]health
 			return nil, caps, err
 		}
 		caps.CollectorRuns = ok
+		if ok {
+			if cols, err := tableColumns(db, "collector_runs"); err == nil {
+				caps.StopReason = cols["stop_reason"]
+			}
+		}
 		for i := range out {
 			if out[i].Collector == "untracked" {
 				continue
 			}
 			if hb, found := heartbeats[out[i].Collector]; found {
 				out[i].Heartbeat = hb.state
+				if hb.stopReason != "" {
+					out[i].StopReason = hb.stopReason
+				}
 			}
 		}
 	}
@@ -276,7 +288,11 @@ func loadCollectorHeartbeats(db *sql.DB, nowMs int64) (map[string]collectorHeart
 	if !cols["run_id"] || !cols["heartbeat_at"] || !cols["stopped_at"] {
 		return nil, false, nil
 	}
-	rows, err := db.Query(`SELECT run_id, heartbeat_at, stopped_at FROM collector_runs`)
+	reasonExpr := "NULL"
+	if cols["stop_reason"] {
+		reasonExpr = "COALESCE(NULLIF(stop_reason,''),'unknown')"
+	}
+	rows, err := db.Query(`SELECT run_id, heartbeat_at, stopped_at, ` + reasonExpr + ` FROM collector_runs`)
 	if err != nil {
 		return nil, true, err
 	}
@@ -286,7 +302,8 @@ func loadCollectorHeartbeats(db *sql.DB, nowMs int64) (map[string]collectorHeart
 	for rows.Next() {
 		var runID string
 		var heartbeat, stopped sql.NullInt64
-		if err := rows.Scan(&runID, &heartbeat, &stopped); err != nil {
+		var reason sql.NullString
+		if err := rows.Scan(&runID, &heartbeat, &stopped, &reason); err != nil {
 			return nil, true, err
 		}
 		state := "unknown"
@@ -300,7 +317,7 @@ func loadCollectorHeartbeats(db *sql.DB, nowMs int64) (map[string]collectorHeart
 		default:
 			state = "active"
 		}
-		out[runID] = collectorHeartbeat{state: state}
+		out[runID] = collectorHeartbeat{state: state, stopReason: reason.String}
 	}
 	return out, true, rows.Err()
 }
@@ -359,7 +376,12 @@ func writeHealth(w io.Writer, groupBy string, groups []healthGroup, caps healthC
 		if caps.CollectorRuns {
 			heartbeatState = "available"
 		}
-		capsText += fmt.Sprintf(" collector_run_id=%s heartbeat=%s", collectorState, heartbeatState)
+		stopState := "absent"
+		if caps.StopReason {
+			stopState = "available"
+		}
+		capsText += fmt.Sprintf(" collector_run_id=%s heartbeat=%s stop_reason=%s",
+			collectorState, heartbeatState, stopState)
 	}
 
 	if len(groups) == 0 {
@@ -390,6 +412,9 @@ func writeHealth(w io.Writer, groupBy string, groups []healthGroup, caps healthC
 			healthAge(g.OldestStreamingAgeMs))
 		if groupBy == "collector" {
 			line += " heartbeat=" + g.Heartbeat
+			if caps.StopReason {
+				line += " stop_reason=" + g.StopReason
+			}
 		}
 		if _, err := fmt.Fprintln(w, line); err != nil {
 			return err

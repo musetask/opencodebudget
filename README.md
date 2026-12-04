@@ -270,6 +270,34 @@ step，不把缺失数据当作 0 毫秒或 0 token。健康统计只覆盖 `cap
   索引；`--since/--until` 由全表扫描变为范围扫描。旧的 `idx_tools_session`
   没有调用方，已删除。
 - **活跃工具期间的静默收尾**：`sweepQuiet` 发现该 session 有未结束工具
-  （且工具年龄小于 `stateTtlMs`）时暂缓 `session_quiet`，避免长 `question`
-  或权限等待被按 10 分钟静默提前结算；超过 `stateTtlMs` 的陈旧工具视为失联，
+  （且工具年龄小于 `toolTimeoutMs`）时暂缓 `session_quiet`，避免长 `question`
+  或权限等待被按 10 分钟静默提前结算；超过 `toolTimeoutMs` 的陈旧工具视为失联，
   仍允许收尾。
+
+### 工具异常收尾与采集器停止原因
+
+工具调用现在在 `execute.before` 就先写一条 `status='running'` 的行，`execute.after`
+再按 `(session, call_id)` 补全，`duration_ms` 用库里的 `ts` 计算——这样实例重载后
+晚到的 `after` 仍能得到真实起点。异常路径都有明确来源：
+
+| 场景 | 行状态 | completion_source | duration |
+| --- | --- | --- | --- |
+| 正常 before + after | `completed` | `after` | 有 |
+| 只有 after | `completed` | `after_only` | `NULL`（不猜） |
+| 只有 before，超 `toolTimeoutMs`（默认 30 分钟） | `incomplete` | `tool_timeout` | `NULL`；晚到的 after 可补全为真实耗时 |
+| before 后实例停止/重载 | `incomplete` | `collector_stopped` | `NULL`；晚到的 after 可补全 |
+| 旧库历史行 | 保持原样 | `NULL` | 原值 |
+
+`stats` 默认多输出一行 `tool_health`（`total/completed/running/incomplete/other/timeout/after_only`），
+`stats --sources` 追加 `collector_stop reason=<原因> n=<实例数>`。采集实例的
+`collector_runs.stop_reason` 区分：
+
+- `plugin_unload`：插件正常卸载/重载；
+- `event_stream_end`：事件订阅正常结束；
+- `lease_lost`：心跳发现租约已被其他实例接管；
+- `lease_expired`：巡检回收心跳过期的实例；
+- `db_error`：心跳写入数据库失败；
+- `unknown`：旧数据或未记录原因。
+
+`stats --group-by collector` 的健康行也会带上每个实例的 `stop_reason`，便于区分
+“重载造成的 incomplete”和“真正失联”。

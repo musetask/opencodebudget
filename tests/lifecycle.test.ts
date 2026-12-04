@@ -573,7 +573,7 @@ it("重复的 step.ended 只结算一行，不把同一 message 的其他行也�
 
 it("有未结束的工具时不按会话静默提前收尾", async t => {
   let fakeNow = 9_000_000;
-  const h = harness(t, { quietMs: 10_000, clock: () => fakeNow });
+  const h = harness(t, { quietMs: 10_000, toolTimeoutMs: 60_000, clock: () => fakeNow });
   const { hooks, toolHooks, raw } = h;
   const cleanup = await h.promise;
   t.after(() => cleanup?.());
@@ -631,4 +631,102 @@ it("同一条 step.started 被多个实例收到时只认领一次", async t => 
   await new Promise(resolve => setImmediate(resolve));
   const owners = raw.prepare("SELECT COUNT(*) n FROM steps WHERE message_id='msg-dup'").get();
   assert.equal(owners?.n, 1, "同一条 message 只能挂到一行");
+});
+
+it("工具先落 running 行，after 用库里的起点算耗时", t => {
+  const { db, raw } = fixture(t);
+  db.startCollector("a", "local", 1000);
+  const id = db.startTool({
+    ts: 1000, session_id: "s", agent: "build", tool: "shell", call_id: "c1",
+    duration_ms: null, status: "running", input_chars: 5, output_chars: null,
+    machine: "local", collector_run_id: "a",
+  });
+  assert.equal(raw.prepare("SELECT status FROM tool_calls WHERE id=?").get(id)?.status, "running");
+  assert.equal(db.hasRunningTool("s", 500), true);
+  assert.equal(db.hasRunningTool("s", 1500), false, "起点早于窗口就不算活跃");
+  assert.equal(db.finishTool({
+    session_id: "s", call_id: "c1", machine: "local", now: 1200,
+    status: "completed", output_chars: 7,
+  }), true);
+  const row = raw.prepare("SELECT * FROM tool_calls WHERE id=?").get(id);
+  assert.equal(row?.status, "completed");
+  assert.equal(row?.duration_ms, 200);
+  assert.equal(row?.output_chars, 7);
+  assert.equal(row?.completion_source, "after");
+  assert.equal(db.hasRunningTool("s", 500), false);
+});
+
+it("只有 before 的工具超时后标记 tool_timeout，不伪造 duration", t => {
+  const { db, raw } = fixture(t);
+  db.startCollector("a", "local", 1000);
+  const run = (callID: string, ts: number) => db.startTool({
+    ts, session_id: "s", agent: "build", tool: "shell", call_id: callID,
+    duration_ms: null, status: "running", input_chars: 5, output_chars: null,
+    machine: "local", collector_run_id: "a",
+  });
+  run("old", 1000);
+  run("fresh", 9000);
+  assert.equal(db.reapTools("local", 10_000, 2_000, "tool_timeout"), 1);
+  const old = raw.prepare("SELECT status, duration_ms, completion_source FROM tool_calls WHERE call_id='old'").get();
+  assert.equal(old?.status, "incomplete");
+  assert.equal(old?.duration_ms, null, "不猜耗时");
+  assert.equal(old?.completion_source, "tool_timeout");
+  assert.equal(raw.prepare("SELECT status FROM tool_calls WHERE call_id='fresh'").get()?.status, "running");
+  // 超时行在 after 到达前保持 NULL 耗时；晚到的 after 用真实起点补全。
+  assert.equal(db.finishTool({
+    session_id: "s", call_id: "old", machine: "local", now: 20_000,
+    status: "completed", output_chars: 1,
+  }), true);
+  const rescued = raw.prepare("SELECT status, duration_ms, completion_source FROM tool_calls WHERE call_id='old'").get();
+  assert.equal(rescued?.status, "completed");
+  assert.equal(rescued?.duration_ms, 19_000);
+  assert.equal(rescued?.completion_source, "after");
+});
+
+it("采集器停止写入 stop_reason，reaper 记 lease_expired 并回收 running 工具", t => {
+  const { db, raw } = fixture(t);
+  db.startCollector("a", "local", 1000);
+  db.startCollector("b", "local", 1000);
+  const run = (runID: string, callID: string) => db.startTool({
+    ts: 1000, session_id: `ses-${runID}`, agent: "build", tool: "shell", call_id: callID,
+    duration_ms: null, status: "running", input_chars: 5, output_chars: null,
+    machine: "local", collector_run_id: runID,
+  });
+  run("a", "c1");
+  run("b", "c2");
+  db.stopCollector("a", 2000, "plugin_unload");
+  assert.equal(raw.prepare("SELECT stop_reason FROM collector_runs WHERE run_id='a'").get()?.stop_reason, "plugin_unload");
+  assert.equal(raw.prepare("SELECT status, completion_source FROM tool_calls WHERE call_id='c1'").get()?.completion_source, "collector_stopped");
+  // 重载后新实例的 after 晚到：仍能补全被回收的工具行。
+  assert.equal(db.finishTool({
+    session_id: "ses-a", call_id: "c1", machine: "local", now: 2500,
+    status: "completed", output_chars: 3,
+  }), true);
+  const rescued = raw.prepare("SELECT status, duration_ms, completion_source FROM tool_calls WHERE call_id='c1'").get();
+  assert.equal(rescued?.status, "completed");
+  assert.equal(rescued?.duration_ms, 1500);
+  assert.equal(rescued?.completion_source, "after");
+
+  db.reapCollectors("local", 5000, 3000); // b 心跳过期
+  assert.equal(raw.prepare("SELECT stop_reason FROM collector_runs WHERE run_id='b'").get()?.stop_reason, "lease_expired");
+  assert.equal(raw.prepare("SELECT completion_source FROM tool_calls WHERE call_id='c2'").get()?.completion_source, "collector_stopped");
+
+  db.stopCollector("a", 6000, "event_stream_end");
+  assert.equal(raw.prepare("SELECT stop_reason FROM collector_runs WHERE run_id='a'").get()?.stop_reason,
+    "plugin_unload", "已停止实例的停止原因不被后到调用覆盖");
+});
+
+it("execute.after 没有 before 时落 after_only 行，不猜耗时", async t => {
+  const h = harness(t, {});
+  const { toolHooks, raw } = h;
+  const cleanup = await h.promise;
+  t.after(() => cleanup?.());
+  toolHooks.get("execute.after")!({
+    sessionID: "s", id: "c9", agent: "build", tool: "read",
+    status: "completed", input: { path: "/x" }, result: "ok",
+  });
+  const row = raw.prepare("SELECT status, duration_ms, completion_source FROM tool_calls WHERE call_id='c9'").get();
+  assert.equal(row?.status, "completed");
+  assert.equal(row?.duration_ms, null);
+  assert.equal(row?.completion_source, "after_only");
 });

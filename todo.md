@@ -14,20 +14,17 @@
       `steps(session_id, message_id)`；删除无调用方的 `idx_tools_session`。
       用 `EXPLAIN QUERY PLAN` 确认时间窗走范围扫描。
 - [x] **避免活跃工具触发 session 静默收尾**：`sweepQuiet` 识别该 session 是否有
-      未结束工具，工具在 `stateTtlMs` 内时暂缓结算；补了回归测试。
+      未结束工具，工具在 `toolTimeoutMs` 内时暂缓结算；补了回归测试。
+- [x] **补齐工具调用异常收尾**：`execute.before` 落 `running` 行，`after` 按
+      `(session, call_id)` 补全；超时记 `tool_timeout`，缺 before 记 `after_only`，
+      重载晚到的 after 可补全 `collector_stopped`，全程不伪造 `duration_ms`。
+- [x] **细分采集器停止原因**：`collector_runs.stop_reason` 区分 `plugin_unload`、
+      `event_stream_end`、`lease_lost`、`lease_expired`、`db_error`；查询层
+      `stats --sources` 与 `--group-by collector` 都会输出。
 
 ## 第二优先级：运行可靠性与诊断
 
-- [ ] **补齐工具调用异常收尾**
-  - 为只有 `execute.before`、没有 `execute.after` 的工具调用增加回收机制。
-  - 超过合理阈值后标记为 `incomplete`，记录明确的
-    `completion_source=tool_timeout`，不要伪造 `duration_ms`。
-  - 统计并暴露 before/after 不匹配数量。
-
-- [ ] **细分采集器停止原因**
-  - 区分正常插件卸载、事件流结束、租约失效和数据库错误。
-  - 为 `collector_runs` 增加可审计的停止原因字段。
-  - 查询层按停止原因汇总，区分插件重载造成的 incomplete 和真正失联。
+（当前没有未完成项。）
 
 ## 第三优先级：长期运行维护与数据治理
 

@@ -232,8 +232,9 @@ ctx-bucket 按 context_chars 分档：s<30k, m=30k~120k, l>120k。
 session 累计值做差分；tok_in_n/tok_out_n 是有效 token 样本数，0 表示没有
 可信样本（missing/ambiguous/legacy 不参与）。
 stats --tokens-only 只输出 token_quality 分组计数，不跑耗时统计。
-stats --sources 额外按 kind/status/completion_source 输出 V2+ 结算来源计数，
-NULL 来源记为 unknown。
+stats 额外输出 tool_health（completed/running/incomplete/other/timeout/after_only）；
+stats --sources 追加按 kind/status/completion_source 的 V2+ 结算来源计数，
+以及按 stop_reason 的采集实例停止原因计数，NULL 来源记为 unknown。
 step_interval_ms 包含工具/权限等待；model_ms 只统计精确模型耗时，缺失显示 -。
 stats --group-by 按请求类型或采集实例+类型显示健康状态、覆盖率和最老悬挂年龄。
 --since 接受正的 Nd（如 3d）或 RFC3339；--until 只接受 RFC3339 且必须晚于
@@ -481,6 +482,13 @@ func runStats(args []string) {
 	}
 
 	fmt.Println(line, "db="+resolveDBPath(*dbPath))
+	if health, ok, err := loadToolHealth(db, w); err != nil {
+		fatal(err)
+	} else if ok {
+		fmt.Printf("tool_health total=%d completed=%d running=%d incomplete=%d other=%d timeout=%d after_only=%d\n",
+			health.total, health.completed, health.running, health.incomplete,
+			health.other, health.timeout, health.afterOnly)
+	}
 	if *sourcesFlag {
 		sources, hasSources, err := countCompletionSources(db, w)
 		if err != nil {
@@ -495,6 +503,17 @@ func runStats(args []string) {
 			for _, s := range sources {
 				fmt.Printf("sources kind=%s status=%s source=%s n=%d\n",
 					s.Kind, s.Status, s.Source, s.N)
+			}
+		}
+		if stops, ok, err := countCollectorStops(db, w); err != nil {
+			fatal(err)
+		} else if !ok {
+			fmt.Println("collector_stop_reason absent（collector_runs 尚无 stop_reason 列）")
+		} else if len(stops) == 0 {
+			fmt.Println("collector_stops n=0（无匹配实例）")
+		} else {
+			for _, s := range stops {
+				fmt.Printf("collector_stop reason=%s n=%d\n", s.Reason, s.N)
 			}
 		}
 	}

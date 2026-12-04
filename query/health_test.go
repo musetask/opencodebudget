@@ -359,11 +359,11 @@ func TestWriteHealthOutput(t *testing.T) {
 		N: 6, Completed: 2, Streaming: 1, Incomplete: 3,
 		Timeout: 1, ReclaimedStopped: 1, ReclaimedUntracked: 1,
 		ModelN: 1, StepIntervalN: 2, TrustedTokenN: 1,
-		OldestStreamingAgeMs: 4000, Heartbeat: "active",
+		OldestStreamingAgeMs: 4000, Heartbeat: "active", StopReason: "plugin_unload",
 	}}
 	caps := healthCaps{
 		TotalMs: true, StepIntervalMs: true, ModelMs: true,
-		TokenQuality: true, CollectorRunID: true, CollectorRuns: false,
+		TokenQuality: true, CollectorRunID: true, CollectorRuns: true, StopReason: true,
 	}
 	var buf bytes.Buffer
 	if err := writeHealth(&buf, "collector", groups, caps); err != nil {
@@ -386,6 +386,8 @@ func TestWriteHealthOutput(t *testing.T) {
 		"trusted_token_n=1 trusted_token_rate=16.7%",
 		"oldest_streaming_age_ms=4000",
 		"heartbeat=active",
+		"stop_reason=plugin_unload",
+		"stop_reason=available",
 	} {
 		if !strings.Contains(out, frag) {
 			t.Fatalf("输出缺少 %q：\n%s", frag, out)

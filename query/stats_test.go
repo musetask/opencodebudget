@@ -495,3 +495,111 @@ func TestCollectorStats(t *testing.T) {
 		t.Fatalf("last heartbeat = %+v, want 2100", s.lastHeartbeat)
 	}
 }
+
+func openToolHealthDB(t *testing.T, withSource bool) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	schema := `CREATE TABLE tool_calls (ts INTEGER NOT NULL, status TEXT`
+	if withSource {
+		schema += `, completion_source TEXT`
+	}
+	schema += `)`
+	if _, err := db.Exec(schema); err != nil {
+		t.Fatalf("schema: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+func TestLoadToolHealth(t *testing.T) {
+	db := openToolHealthDB(t, true)
+	for _, row := range []struct {
+		ts     int64
+		status string
+		source any
+	}{
+		{100, "completed", "after"},
+		{200, "running", nil},
+		{300, "incomplete", "tool_timeout"},
+		{400, "completed", "after_only"},
+		{500, "error", nil},
+	} {
+		if _, err := db.Exec(`INSERT INTO tool_calls (ts,status,completion_source) VALUES (?,?,?)`,
+			row.ts, row.status, row.source); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+	h, ok, err := loadToolHealth(db, timeWindow{})
+	if err != nil || !ok {
+		t.Fatalf("loadToolHealth ok=%v err=%v", ok, err)
+	}
+	if h.total != 5 || h.completed != 2 || h.running != 1 || h.incomplete != 1 || h.other != 1 {
+		t.Fatalf("tool health = %+v", h)
+	}
+	if h.timeout != 1 || h.afterOnly != 1 {
+		t.Fatalf("tool sources = timeout:%d after_only:%d", h.timeout, h.afterOnly)
+	}
+
+	old := openToolHealthDB(t, false)
+	if _, err := old.Exec(`INSERT INTO tool_calls (ts,status) VALUES (100,'completed'),(200,'running')`); err != nil {
+		t.Fatalf("old insert: %v", err)
+	}
+	oh, ok, err := loadToolHealth(old, timeWindow{})
+	if err != nil || !ok {
+		t.Fatalf("old loadToolHealth ok=%v err=%v", ok, err)
+	}
+	if oh.completed != 1 || oh.running != 1 || oh.timeout != 0 || oh.afterOnly != 0 {
+		t.Fatalf("old tool health = %+v", oh)
+	}
+}
+
+func TestCountCollectorStops(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.Exec(`CREATE TABLE collector_runs (
+		run_id TEXT PRIMARY KEY, machine TEXT, started_at INTEGER,
+		heartbeat_at INTEGER, stopped_at INTEGER, stop_reason TEXT)`); err != nil {
+		t.Fatalf("schema: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO collector_runs
+		(run_id,machine,started_at,heartbeat_at,stopped_at,stop_reason) VALUES
+		('a','m',1,2,3,'plugin_unload'),
+		('b','m',1,2,3,'plugin_unload'),
+		('c','m',1,2,3,'lease_expired'),
+		('d','m',1,2,3,NULL)`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	stops, ok, err := countCollectorStops(db, timeWindow{})
+	if err != nil || !ok {
+		t.Fatalf("countCollectorStops ok=%v err=%v", ok, err)
+	}
+	want := []collectorStopCount{{"plugin_unload", 2}, {"lease_expired", 1}, {"unknown", 1}}
+	if len(stops) != len(want) {
+		t.Fatalf("stops = %+v", stops)
+	}
+	for i := range want {
+		if stops[i] != want[i] {
+			t.Fatalf("stops[%d] = %+v, want %+v", i, stops[i], want[i])
+		}
+	}
+
+	old, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open old: %v", err)
+	}
+	t.Cleanup(func() { old.Close() })
+	if _, err := old.Exec(`CREATE TABLE collector_runs (
+		run_id TEXT PRIMARY KEY, machine TEXT, started_at INTEGER,
+		heartbeat_at INTEGER, stopped_at INTEGER)`); err != nil {
+		t.Fatalf("old schema: %v", err)
+	}
+	if _, ok, err := countCollectorStops(old, timeWindow{}); err != nil || ok {
+		t.Fatalf("旧库应报告 stop_reason 不可用：ok=%v err=%v", ok, err)
+	}
+}

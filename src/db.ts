@@ -58,6 +58,9 @@ export interface ToolRow {
   input_chars: number | null;
   output_chars: number | null;
   machine: string;
+  /** running/completed/incomplete 之外的来源：after_only、tool_timeout、collector_stopped 等。 */
+  completion_source?: string | null;
+  collector_run_id?: string | null;
 }
 
 const SCHEMA = `
@@ -98,7 +101,9 @@ CREATE TABLE IF NOT EXISTS tool_calls (
   status TEXT,
   input_chars INTEGER,
   output_chars INTEGER,
-  machine TEXT NOT NULL
+  machine TEXT NOT NULL,
+  completion_source TEXT,
+  collector_run_id TEXT
 );
 CREATE TABLE IF NOT EXISTS usage_snapshots (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -117,6 +122,7 @@ CREATE TABLE IF NOT EXISTS collector_runs (
   started_at INTEGER NOT NULL,
   heartbeat_at INTEGER NOT NULL,
   stopped_at INTEGER,
+  stop_reason TEXT,
   duplicate_events INTEGER NOT NULL DEFAULT 0,
   out_of_order_events INTEGER NOT NULL DEFAULT 0
 );
@@ -176,10 +182,25 @@ export type BudgetDb = {
   /** 没有本地 pending 时，按 session 找回最近一条无 messageID 的 streaming 主步骤。 */
   findStreamingStep(sessionID: string, kind: string, since: number): { id: number; ts: number } | null;
   insertTool(row: ToolRow): void;
+  /** 工具开始：先落 running 行，after 缺失时也能被巡检回收。 */
+  startTool(row: ToolRow): number;
+  /** 工具结束：按 (session, call_id) 找最近的 running 行，用库里的 ts 算 duration。 */
+  finishTool(patch: {
+    session_id: string;
+    call_id: string;
+    machine: string;
+    now: number;
+    status: string;
+    output_chars: number | null;
+  }): boolean;
+  /** 超过 maxAgeMs 仍 running 的工具标记为 incomplete，不伪造 duration_ms。 */
+  reapTools(machine: string, now: number, maxAgeMs: number, source: string): number;
+  /** session 是否还有 maxAgeMs 内开始的未结束工具（静默收尾用）。 */
+  hasRunningTool(sessionID: string, since: number): boolean;
   insertUsageSnapshot(row: UsageSnapshotRow): "accepted" | "duplicate" | "out_of_order";
   startCollector(runId: string, machine: string, now: number): void;
   heartbeatCollector(runId: string, now: number): boolean;
-  stopCollector(runId: string, now: number): void;
+  stopCollector(runId: string, now: number, reason?: string): void;
   reapCollectors(machine: string, now: number, leaseMs: number): void;
   getTokenQuality(sessionID: string, start: number, end: number): "missing" | "ambiguous";
   recordEventSample(collectorRunId: string, type: string, now: number, sample: string): void;
@@ -220,6 +241,8 @@ export function openDb(dbPath: string): BudgetDb {
       model_start_at: "INTEGER",
     },
     usage_snapshots: { event_id: "TEXT", collector_run_id: "TEXT" },
+    tool_calls: { completion_source: "TEXT", collector_run_id: "TEXT" },
+    collector_runs: { stop_reason: "TEXT" },
   })) {
     const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(r => r.name));
     for (const [column, definition] of Object.entries(columns)) {
@@ -232,6 +255,8 @@ export function openDb(dbPath: string): BudgetDb {
     CREATE INDEX IF NOT EXISTS idx_steps_ts ON steps(ts);
     CREATE INDEX IF NOT EXISTS idx_steps_message ON steps(session_id, message_id);
     CREATE INDEX IF NOT EXISTS idx_tool_calls_ts ON tool_calls(ts);
+    -- 工具超时巡检只关心 running 行；其余状态不进索引热路径。
+    CREATE INDEX IF NOT EXISTS idx_tool_calls_status ON tool_calls(status, ts);
     -- 旧索引只服务 session 过滤，但查询层不按 session 查；换成 ts 索引省空间。
     DROP INDEX IF EXISTS idx_tools_session;`);
 
@@ -302,9 +327,9 @@ export function openDb(dbPath: string): BudgetDb {
   `);
   const insertToolStmt = db.prepare(`
     INSERT INTO tool_calls (ts, session_id, agent, tool, call_id, duration_ms, status,
-      input_chars, output_chars, machine)
+      input_chars, output_chars, machine, completion_source, collector_run_id)
     VALUES (@ts, @session_id, @agent, @tool, @call_id, @duration_ms, @status,
-      @input_chars, @output_chars, @machine)
+      @input_chars, @output_chars, @machine, @completion_source, @collector_run_id)
   `);
   const insertUsageSnapshotStmt = db.prepare(`
     INSERT INTO usage_snapshots
@@ -427,7 +452,52 @@ export function openDb(dbPath: string): BudgetDb {
         input_chars: row.input_chars,
         output_chars: row.output_chars,
         machine: row.machine,
+        completion_source: row.completion_source ?? null,
+        collector_run_id: row.collector_run_id ?? null,
       });
+    },
+    startTool(row: ToolRow): number {
+      const r = insertToolStmt.run({
+        ts: row.ts,
+        session_id: row.session_id,
+        agent: row.agent,
+        tool: row.tool,
+        call_id: row.call_id,
+        duration_ms: null,
+        status: "running",
+        input_chars: row.input_chars,
+        output_chars: null,
+        machine: row.machine,
+        completion_source: null,
+        collector_run_id: row.collector_run_id ?? null,
+      });
+      return Number(r.lastInsertRowid);
+    },
+    finishTool({ session_id, call_id, machine, now, status, output_chars }) {
+      // running，或已被巡检/重载标记 incomplete 的行：晚到的 after 仍然能补全。
+      // 这不是伪造耗时——起点取库里的 ts，结束取真实 after 时刻。
+      const row = db.prepare(`SELECT id, ts FROM tool_calls
+        WHERE session_id=? AND call_id=? AND machine=?
+          AND (status='running'
+            OR (status='incomplete'
+              AND completion_source IN ('collector_stopped','tool_timeout')))
+        ORDER BY id DESC LIMIT 1`).get(session_id, call_id, machine);
+      if (!row) return false;
+      // 用库里的 ts 算耗时，实例重载后 after 晚到也能得到真实起点。
+      db.prepare(`UPDATE tool_calls SET duration_ms=?, status=?, output_chars=?,
+        completion_source='after' WHERE id=?`).run(
+        Math.max(0, now - Number(row.ts)), status, output_chars, row.id,
+      );
+      return true;
+    },
+    reapTools(machine, now, maxAgeMs, source) {
+      const cutoff = now - maxAgeMs;
+      return Number(db.prepare(`UPDATE tool_calls SET status='incomplete', completion_source=?
+        WHERE machine=? AND status='running' AND ts<=?`).run(source, machine, cutoff).changes);
+    },
+    hasRunningTool(sessionID, since) {
+      return !!db.prepare(`SELECT 1 FROM tool_calls
+        WHERE session_id=? AND status='running' AND ts>=? LIMIT 1`).get(sessionID, since);
     },
     insertUsageSnapshot(row) {
       return transaction(() => {
@@ -458,18 +528,25 @@ export function openDb(dbPath: string): BudgetDb {
     heartbeatCollector(runId, now) {
       return db.prepare("UPDATE collector_runs SET heartbeat_at = ? WHERE run_id = ? AND stopped_at IS NULL").run(now,runId).changes > 0;
     },
-    stopCollector(runId, now) {
+    stopCollector(runId, now, reason = "unknown") {
       transaction(() => {
-        db.prepare("UPDATE collector_runs SET stopped_at = ? WHERE run_id = ? AND stopped_at IS NULL").run(now,runId);
+        // 只有第一次停止写入原因：重载收尾和事件流结束可能都调用，先到者为准。
+        db.prepare(`UPDATE collector_runs SET stopped_at=?, stop_reason=?
+          WHERE run_id=? AND stopped_at IS NULL`).run(now, reason, runId);
         db.prepare(`UPDATE steps SET status='incomplete', quality='incomplete', completion_source='collector_stopped'
           WHERE collector_run_id=? AND status='streaming'`).run(runId);
+        db.prepare(`UPDATE tool_calls SET status='incomplete', completion_source='collector_stopped'
+          WHERE collector_run_id=? AND status='running'`).run(runId);
       });
     },
     reapCollectors(machine, now, leaseMs) {
       transaction(() => {
-        db.prepare("UPDATE collector_runs SET stopped_at=? WHERE machine=? AND stopped_at IS NULL AND heartbeat_at<?").run(now,machine,now-leaseMs);
+        db.prepare(`UPDATE collector_runs SET stopped_at=?, stop_reason='lease_expired'
+          WHERE machine=? AND stopped_at IS NULL AND heartbeat_at<?`).run(now,machine,now-leaseMs);
         db.prepare(`UPDATE steps SET status='incomplete',quality='incomplete',completion_source='collector_stopped'
           WHERE status='streaming' AND collector_run_id IN (SELECT run_id FROM collector_runs WHERE machine=? AND stopped_at IS NOT NULL)`).run(machine);
+        db.prepare(`UPDATE tool_calls SET status='incomplete', completion_source='collector_stopped'
+          WHERE status='running' AND collector_run_id IN (SELECT run_id FROM collector_runs WHERE machine=? AND stopped_at IS NOT NULL)`).run(machine);
         // 旧 V2 无实例身份，只回收本机、超过租约的悬挂行；V1 历史保持原样。
         db.prepare(`UPDATE steps SET status='incomplete',quality='incomplete',completion_source='collector_untracked'
           WHERE machine=? AND capture_version>=2 AND collector_run_id IS NULL AND status='streaming' AND ts<?`).run(machine,now-leaseMs);
