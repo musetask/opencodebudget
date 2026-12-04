@@ -204,6 +204,12 @@ export type BudgetDb = {
   reapCollectors(machine: string, now: number, leaseMs: number): void;
   getTokenQuality(sessionID: string, start: number, end: number): "missing" | "ambiguous";
   recordEventSample(collectorRunId: string, type: string, now: number, sample: string): void;
+  /** 执行 WAL checkpoint；busy>0 表示有读者/写者占锁，checkpoint 不完整。 */
+  checkpoint(mode?: "PASSIVE" | "TRUNCATE" | "FULL"): {
+    busy: number;
+    log: number;
+    checkpointed: number;
+  };
   updateStepExact(id: number, patch: {
     model_ms: number;
     step_interval_ms?: number | null;
@@ -568,6 +574,17 @@ export function openDb(dbPath: string): BudgetDb {
         type, collectorRunId, now, now, sample,
       );
     },
+    checkpoint(mode = "PASSIVE") {
+      // PRAGMA 不接受参数绑定，mode 只可能是内部枚举，不含外部输入。
+      const row = db
+        .prepare(`PRAGMA wal_checkpoint(${mode})`)
+        .get() as { busy?: number; log?: number; checkpointed?: number } | undefined;
+      return {
+        busy: Number(row?.busy ?? 0),
+        log: Number(row?.log ?? 0),
+        checkpointed: Number(row?.checkpointed ?? 0),
+      };
+    },
     updateStepExact(id, patch) {
       const result = db.prepare(`UPDATE steps SET model_ms=@model_ms,
         step_interval_ms=COALESCE(@step_interval_ms, step_interval_ms),
@@ -585,6 +602,12 @@ export function openDb(dbPath: string): BudgetDb {
       return result.changes > 0;
     },
     close(): void {
+      // 正常卸载时尽量把 WAL 收回主库，避免每次重启都留下增长的 -wal。
+      try {
+        this.checkpoint("TRUNCATE");
+      } catch {
+        // 关闭路径不因 checkpoint 失败而阻塞。
+      }
       db.close();
     },
   };

@@ -230,7 +230,8 @@ it("事件形状样本全局按 type 去重，长字符串只记长度", async t
     await new Promise(resolve => setImmediate(resolve));
   };
   const event = { type: "session.usage.updated", id: "e1", created: 123,
-    data: { sessionID: "s", tokens: { input: 1 }, text: "x".repeat(500) } };
+    data: { sessionID: "s", model: { providerID: "qiniu", id: "deepseek-v4" },
+      tokens: { input: 1 }, text: "x".repeat(500) } };
   await send(event);
   await send({ ...event, id: "e2" });
   const rows = raw.prepare("SELECT type, first_seen_at, last_seen_at, sample FROM event_shapes").all();
@@ -239,6 +240,18 @@ it("事件形状样本全局按 type 去重，长字符串只记长度", async t
   const sample = JSON.parse(rows[0].sample as string);
   assert.equal(sample.type, "session.usage.updated");
   assert.equal(sample.data.text, "<len:500>", "长字符串不落库");
+  assert.equal(sample.__shape_version, 2, "形状样本带结构版本号");
+  assert.equal(sample.id, "<len:2>", "事件 ID 只记长度");
+  assert.equal(sample.data.sessionID, "<len:1>", "sessionID 只记长度");
+  assert.match(sample.data.model.providerID, /^<id:[0-9a-f]{8}>$/, "provider 只记稳定哈希");
+  assert.match(sample.data.model.id, /^<id:[0-9a-f]{8}>$/, "model 只记稳定哈希");
+  assert.ok(!JSON.stringify(sample).includes("qiniu"), "样本里不能出现 provider 原文");
+  assert.ok(!JSON.stringify(sample).includes("deepseek-v4"), "样本里不能出现 model 原文");
+
+  // 扁平 model 字符串同样保留稳定哈希，而不是脱敏成长度。
+  await send({ type: "session.model.switch", model: "deepseek-v4" });
+  const flat = raw.prepare("SELECT sample FROM event_shapes WHERE type='session.model.switch'").get();
+  assert.match(JSON.parse(flat?.sample as string).model, /^<id:[0-9a-f]{8}>$/);
 });
 
 it("多个采集实例只保留一份事件形状样本", async t => {
@@ -258,7 +271,7 @@ it("多个采集实例只保留一份事件形状样本", async t => {
   await send(b.deliver, "b1", "second");
   const rows = raw.prepare("SELECT type, collector_run_id, sample FROM event_shapes").all();
   assert.equal(rows.length, 1, "两个实例只写一行");
-  assert.equal(JSON.parse(rows[0].sample as string).data.text, "second", "后到的形状覆盖旧样本");
+  assert.equal(JSON.parse(rows[0].sample as string).data.text, "<len:6>", "后到的形状覆盖旧样本，内容仍脱敏");
 });
 
 it("多个实例收到同一条 usage 快照只写一次，同一实例重复仍计数", async t => {

@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { openDb, resolveDbPath, type BudgetDb } from "./db.ts";
 import { getMachineFingerprint } from "./fingerprint.ts";
 import { estimateContextChars, safeChars } from "./recorder.ts";
@@ -140,6 +140,11 @@ export default Plugin.define({
       typeof opts.toolTimeoutMs === "number" && Number.isFinite(opts.toolTimeoutMs)
         ? opts.toolTimeoutMs
         : 30 * 60 * 1000;
+    // 连续多久没有新事件才做 WAL checkpoint：空闲时回收 -wal，避免长期占用。
+    const checkpointIdleMs =
+      typeof opts.checkpointIdleMs === "number" && Number.isFinite(opts.checkpointIdleMs)
+        ? opts.checkpointIdleMs
+        : 60 * 1000;
     const stateTtlMs = Math.max(leaseMs, quietMs, titleTimeoutMs) * 2;
     db.startCollector(runId, machine, now());
     db.reapCollectors(machine, now(), leaseMs);
@@ -156,6 +161,8 @@ export default Plugin.define({
     // title 请求的活跃时刻单独记：title 收尾不能等整个 session 静默。
     const titleSeen = new Map<string, number>();
     let active = true;
+    // 最近一次收到事件的时间：WAL checkpoint 只在空闲时执行。
+    let lastEventAt = now();
     const key = (sessionID: string, kind: string) => `${sessionID}:${kind}`;
     const messageKey = (sessionID: string, messageID: string) => `${sessionID}:${messageID}`;
 
@@ -433,25 +440,47 @@ export default Plugin.define({
       }
     };
 
-    // --- 事件形状诊断：每种类型首次到达时记录结构样本（内容截断），用于确认
-    // session.idle 等结束信号是否真的投递到插件。只记形状不记正文。 ---
+    // --- 事件形状诊断：每种类型首次到达时记录结构样本。默认只保留字段名、
+    // 类型和长度：字符串只记 `<len:N>`，provider/model 只记稳定哈希。形状变化
+    // 仍可通过样本差异检测，但无法从样本反查会话/模型/正文。 ---
+    const SHAPE_VERSION = 2;
     const seenTypes = new Set<string>();
-    const sampleShape = (value: unknown, depth = 0): unknown => {
+    const shapeIdHash = (value: string) =>
+      createHash("sha256").update(value).digest("hex").slice(0, 8);
+    // provider/model 标识保留稳定值；其他字符串一律脱敏成长度。
+    const isIdKey = (key: string, parentKey: string) =>
+      key === "providerID" ||
+      key === "providerId" ||
+      key === "provider" ||
+      key === "modelID" ||
+      key === "modelId" ||
+      key === "model" || // model 是字符串时保留稳定哈希；对象走递归
+      (key === "id" && parentKey === "model");
+    const sampleShape = (
+      value: unknown,
+      depth = 0,
+      key = "",
+      parentKey = "",
+    ): unknown => {
       if (value == null || typeof value === "number" || typeof value === "boolean") {
         return value;
       }
       if (typeof value === "string") {
-        return value.length > 64 ? `<len:${value.length}>` : value;
+        // 根 type 是形状索引而不是可关联 ID，保留原值。
+        if (depth === 1 && key === "type" && parentKey === "") return value;
+        if (isIdKey(key, parentKey)) return `<id:${shapeIdHash(value)}>`;
+        return `<len:${value.length}>`;
       }
       if (Array.isArray(value)) {
         if (depth >= 3) return `<array:${value.length}>`;
-        return value.slice(0, 8).map((v) => sampleShape(v, depth + 1));
+        return value.slice(0, 8).map((v) => sampleShape(v, depth + 1, key, parentKey));
       }
       if (typeof value === "object") {
         if (depth >= 3) return "<object>";
         const out: Record<string, unknown> = {};
+        if (depth === 0) out.__shape_version = SHAPE_VERSION;
         for (const [k, v] of Object.entries(value as Record<string, unknown>).slice(0, 24)) {
-          out[k] = sampleShape(v, depth + 1);
+          out[k] = sampleShape(v, depth + 1, k, key);
         }
         return out;
       }
@@ -651,6 +680,7 @@ export default Plugin.define({
         for await (const event of ctx.event.subscribe({
           signal: controller.signal,
         })) {
+          lastEventAt = now();
           safe(() => {
             if (!db) return;
             recordEventSample(event);
@@ -741,6 +771,19 @@ export default Plugin.define({
         db.reapCollectors(machine, t, leaseMs);
         db.reapTools(machine, t, toolTimeoutMs, "tool_timeout");
         sweepQuiet();
+        // 空闲才 checkpoint：TRUNCATE 会等所有读者释放，失败只记录不阻塞事件。
+        if (t - lastEventAt >= checkpointIdleMs) {
+          try {
+            const c = db.checkpoint("TRUNCATE");
+            if (c.busy > 0 || c.checkpointed > 0) {
+              console.error(
+                `[budget-recorder] wal checkpoint busy=${c.busy} log=${c.log} checkpointed=${c.checkpointed}`,
+              );
+            }
+          } catch (err) {
+            console.error("[budget-recorder] wal checkpoint failed:", err);
+          }
+        }
       });
     }, 60 * 1000);
     timeout.unref();
