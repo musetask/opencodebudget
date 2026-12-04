@@ -91,12 +91,17 @@ plan 阶段由插件直接注入粗档位，不用调工具；执行中模型可
 - 阈值远大于最长工具执行（历史 subagent p90 约 6 分钟），活跃流不会因时长被
   误杀；超过 10 分钟完全无事件的慢工具轮次会被提前收尾，属已知取舍，
   `completion_source='session_quiet'` 可审计。
-- 每种事件类型首次到达时写入 `event_shapes` 表（结构样本，长字符串只记
-  长度，不含正文），并在日志打一行 first-seen。用它可以确认 idle 信号是否
-  真的投递到插件、以及真实事件形状，为第二版精确结算提供依据。
+- 每种事件类型首次到达时写入 `event_shapes` 表，并在日志打一行 first-seen。
+  样本只保留字段名、类型和长度：字符串一律记 `<len:N>`，provider/model 记
+  稳定哈希 `<id:xxxxxxxx>`，根上带 `__shape_version`。样本里不落会话、模型、
+  ID 或正文，但仍可通过样本差异发现事件形状变化。
 - `event_shapes` 以 `type` 为主键，全局只保留一行；旧 `event_samples` 按
   `(type, collector_run_id)` 每个采集实例写一遍，热重载几次就会把库撑大，
   启动时会自动迁移并把旧表删除。
+- WAL 只在空闲时回收：连续 `checkpointIdleMs`（默认 60 秒）没有新事件后执行
+  `PRAGMA wal_checkpoint(TRUNCATE)`，正常卸载时也会尽力 checkpoint。`busy>0`
+  或有实际回收量时打 `wal checkpoint busy=... log=... checkpointed=...`
+  日志，失败只记录，不阻塞事件处理。
 
 ### title 收尾（第一版补丁）
 
@@ -191,7 +196,9 @@ cd query
 当前采集器在收到完整 `session.step.*` 事件时生成 `message`，否则生成
 `missing/ambiguous`，不会把会话累计 token 写进单步列。
 `steps --tokens` 只统计 `message/snapshot_delta` 的原始单步值，并显示有效样本数，
-不再对旧数据或跨缺失步骤的累计值做差分。延迟到结算后的快照保留在快照表中，
+不再对旧数据或跨缺失步骤的累计值做差分。同一白名单还驱动 `cache_read_n`、
+`cache_read p50/p90` 和 `cache_ratio`，让 0 缓存退化可见；没有可信样本时显示 `-`。
+延迟到结算后的快照保留在快照表中，
 不会追溯修改该 step。精确事件缺失的历史 bounded 行仍保持原有质量，不回填猜测值。
 
 ### 耗时口径与分组健康检查
@@ -242,6 +249,32 @@ step，不把缺失数据当作 0 毫秒或 0 token。健康统计只覆盖 `cap
 - `collector_runs` 按“实例生命周期与窗口有交集”统计（`started_at < until`
   且未停止或 `stopped_at > since`）；重复/乱序计数器仍是实例生命周期累计值，
   窗口只决定纳入哪些实例。
+
+### message 去重、缓存可见性与时间趋势
+
+`steps` 默认按 `(session_id, message_id)` 归并重试行：同一 message 只保留一条，
+优先 `quality=exact`，否则取最新 `ts`。去重发生在相邻 step 判定之前，重试行不会
+把其他 step 误判成 `suspect`；`--keep-duplicates` 输出重试原始视图。旧库缺少
+`message_id` 列时自动退回去重前行为。
+
+`steps --tokens` 同时输出 cache 可见性：
+
+- `cache_read_n`：可信 usage 样本中 `cache_read` 非 NULL 的行数；
+- `cache_read p50/p90`：单步 cache_read token 档位；
+- `cache_ratio`：`sum(cache_read) / sum(input_tokens + cache_read)`，分母为 0
+  或没有可信样本时显示 `-`。
+
+时间趋势用 `--bucket day|hour`，按 UTC 归桶：
+
+```sh
+./query/query steps --since 3d --bucket day --tokens
+./query/query stats --since 3d --bucket day
+./query/query stats --since 2d --bucket hour
+```
+
+`steps` 只为有数据的桶输出分组；`stats` 在显式窗口下会枚举窗口覆盖的全部桶，
+包括空桶（3 天窗口通常得到 4 个日桶，首尾截断），桶内计数之和等于窗口总数。
+桶数超过 2400 时直接报错，避免误用 `--since 10000d --bucket hour` 刷屏。
 
 结算来源汇总可单独打开：
 
@@ -301,3 +334,49 @@ step，不把缺失数据当作 0 毫秒或 0 token。健康统计只覆盖 `cap
 
 `stats --group-by collector` 的健康行也会带上每个实例的 `stop_reason`，便于区分
 “重载造成的 incomplete”和“真正失联”。
+
+### 运维指标、title 独立质量与保留期清理
+
+`stats` 默认多输出一行 `ops`：
+
+- `db_size_bytes` / `wal_size_bytes`：账本与 WAL 文件大小，文件不存在时 `-`；
+- `event_shapes_rows`：事件形状行数；
+- `runs_per_day`：窗口内采集实例数 / 窗口天数（全时段按账本跨度，不足一天按一天）；
+- `overlapping_runs`：时间区间有交集的采集实例对数，用来发现热重载叠跑。
+
+`stats --title` 单独统计 `kind=title`：完成率、响应体可观测率
+（`title_response_end` 占比）以及 `title_response_end` / `title_no_body` /
+`title_clone_failed` / `title_read_failed` / `title_timeout` 等来源计数，
+不与 primary 混算；旧库缺 `completion_source` 时输出 `title absent`。
+
+保留期清理是查询层唯一的写库命令，默认 dry-run：
+
+```sh
+./query/query prune --older-than 30d            # 只统计将删除的行数
+./query/query prune --older-than 30d --yes      # 在事务里真正删除
+```
+
+`prune` 按 `steps.ts`、`tool_calls.ts`、`usage_snapshots.created`、
+`event_shapes.last_seen_at` 删行，只删严格早于截止点的行；`collector_runs`
+只删已停止且早于保留期的实例，仍被保留期内 steps/tool_calls/usage_snapshots
+引用的 `run_id` 会保留。dry-run 以只读方式打开、与实际删除行数一致；缺表/缺列
+时该表输出 `skipped`，不会把“列不存在”当成 0 行。
+
+### 工具分组、机器过滤与查询基准
+
+- `tools` 默认只统计普通执行工具；`question`、`permission`、`subagent` 等
+  交互/等待工具用 `--group wait` 单列，`--group all` 输出全部并带
+  `interactive=0|1`，普通工具的 p50/p90 不再被用户思考时间放大。
+- `steps` / `tools` / `stats` 都支持 `--machine <指纹>`；`stats` 的计数、
+  token 质量、来源、tool_health、bucket、title 和采集实例汇总使用同一机器
+  过滤（`ops` 的 db/wal 大小仍是全库文件大小）。
+- `query/explain_test.go` 断言 `steps` / `tool_calls` 的时间窗命中
+  `idx_steps_ts` / `idx_tool_calls_ts`，删索引的负向用例会退化为全表扫描。
+- 大库基准（默认 20 万 step，`BUDGET_BENCH_ROWS=1000000` 可放大）：
+
+```sh
+cd query && go test -run '^$' -bench BenchmarkLedgerQueries -benchmem
+```
+
+基准覆盖窗口计数、steps 加载、token 质量、日分桶和 prune dry-run，用来明确
+查询成本上限；`ops` 行持续观察 DB/WAL 大小，checkpoint 日志观察锁等待。

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strings"
 )
 
 // healthCaps 记录库实际提供了哪些健康统计能力。新列缺失不是错误：
@@ -73,7 +74,7 @@ func optionalCol(cols map[string]bool, name string) string {
 
 // loadHealth 读取 steps 并按 kind 或 collector_run_id+kind 聚合成健康分组。
 // 它只做 SELECT；新列缺失时降级，不修改数据库。
-func loadHealth(db *sql.DB, groupBy string, nowMs int64, w timeWindow) ([]healthGroup, healthCaps, error) {
+func loadHealth(db *sql.DB, groupBy string, nowMs int64, w timeWindow, filters ...statFilter) ([]healthGroup, healthCaps, error) {
 	groupBy, err := healthGroupBy(groupBy)
 	if err != nil {
 		return nil, healthCaps{}, err
@@ -109,10 +110,18 @@ func loadHealth(db *sql.DB, groupBy string, nowMs int64, w timeWindow) ([]health
 		` + optionalCol(cols, "input_tokens") + `,
 		` + optionalCol(cols, "output_tokens") + `
 		FROM steps`
+	var conds []string
 	var wargs []any
 	if cond, args := w.where("ts"); cond != "" {
-		query += ` WHERE ` + cond
-		wargs = args
+		conds = append(conds, cond)
+		wargs = append(wargs, args...)
+	}
+	if cond, fargs := firstFilter(filters).cond("machine"); cond != "" {
+		conds = append(conds, cond)
+		wargs = append(wargs, fargs...)
+	}
+	if len(conds) > 0 {
+		query += ` WHERE ` + strings.Join(conds, " AND ")
 	}
 	rows, err := db.Query(query, wargs...)
 	if err != nil {
@@ -425,8 +434,8 @@ func writeHealth(w io.Writer, groupBy string, groups []healthGroup, caps healthC
 
 // printHealth 按 kind 或 collector 输出分组健康行。nowMs 只用于计算
 // streaming 年龄和 collector 心跳失联，调用方传入 Unix 毫秒。
-func printHealth(db *sql.DB, groupBy string, nowMs int64, w timeWindow) error {
-	groups, caps, err := loadHealth(db, groupBy, nowMs, w)
+func printHealth(db *sql.DB, groupBy string, nowMs int64, w timeWindow, filters ...statFilter) error {
+	groups, caps, err := loadHealth(db, groupBy, nowMs, w, filters...)
 	if err != nil {
 		return err
 	}

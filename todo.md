@@ -29,6 +29,33 @@
 - `tool_health` 正常，`timeout/after_only` 持续观察应为 0。
 - 账本约 14 MB；`event_shapes` 约 64 行。
 
+已完成的查询层 P1/P2（待提交）：
+
+- P1-1 `budget prune` 保留期清理：默认 dry-run（只读打开），`--yes` 才在事务中
+  删除；按表计数后再删，`collector_runs` 只删已停止实例并保留仍被引用者，
+  缺表/缺列降级为 `skipped`。
+- P1-2 `steps` 默认按 `(session_id, message_id)` 去重，`--keep-duplicates`
+  保留原始视图；去重先于 LEAD，suspect 不再被重试行放大。
+- P1-3 `steps --tokens` 输出 `cache_read_n` / `cache_read p50/p90` /
+  `cache_ratio`，无可信样本时降级为 `-`。
+- P1-4 `steps` / `stats` 支持 `--bucket day|hour`；stats 显式窗口会补齐空桶。
+- P1-5 `stats` 增加 `ops` 行：db/wal 大小、`event_shapes_rows`、
+  `runs_per_day`、`overlapping_runs`。
+- P1-6 `stats --title` 单独输出 title 完成率、响应体可观测率与 `title_*`
+  来源计数，不与 primary 混算。
+- P2-7 记录层空闲时 `wal_checkpoint(TRUNCATE)`，busy/回收量有日志；卸载时
+  尽力 checkpoint，失败不阻塞事件。
+- P2-8 `event_shapes` 样本脱敏：字符串只记 `<len:N>`，provider/model 记稳定
+  哈希，根上带 `__shape_version`。
+- P2-9 `tools --group exec|wait|all` 单列交互/等待工具（question/subagent 等），
+  输出带 `interactive=0|1`。
+- P2-10 `steps` / `tools` / `stats` 支持 `--machine`，计数/质量/来源/bucket/
+  title/采集实例汇总同口径。
+- P2-11 `explain_test.go` 断言时间窗命中 `idx_steps_ts` / `idx_tool_calls_ts`，
+  含删索引负向用例。
+- P2-12 `BenchmarkLedgerQueries` 覆盖 20 万~100 万 step 的计数/加载/分桶/
+  prune dry-run 成本，配合 `ops` 与 checkpoint 日志观察长期运行。
+
 ## 验证命令（每次改动后都跑）
 
 ```sh
@@ -50,7 +77,7 @@ cd query && go test -count=1 ./... && go build -o query .
 
 ## P1：建议下一批做
 
-### 1. 数据库保留策略 + prune 命令
+### 1. ✅ 数据库保留策略 + prune 命令（已完成）
 
 - 目标：给 `steps`、`tool_calls`、`usage_snapshots`、`event_shapes`、
   `collector_runs` 定义可配置保留期，提供 dry-run。
@@ -68,7 +95,7 @@ cd query && go test -count=1 ./... && go build -o query .
   - 有 Go 单元测试（内存库）覆盖 dry-run、边界时间、缺表/缺列。
 - 风险：误删账本。先做 dry-run，再加 `--yes` 之类的显式确认。
 
-### 2. `steps` 按 message 默认去重
+### 2. ✅ `steps` 按 message 默认去重（已完成）
 
 - 目标：同一 `(session_id, message_id)` 的重试行默认只保留一条（优先 `exact`，
   否则最新），避免 p50/p90 和 token 样本被重复行放大。
@@ -82,7 +109,7 @@ cd query && go test -count=1 ./... && go build -o query .
   - `--keep-duplicates` 与当前输出一致。
   - 新增 Go 测试：同 message 的 bounded+exact 只选 exact。
 
-### 3. 缓存可见性
+### 3. ✅ 缓存可见性（已完成）
 
 - 目标：`steps --tokens` 输出 `cache_read` 和缓存命中比例，让 0 缓存退化可见。
 - 现状：qiniu/deepseek-v4-1-flash 约 75% 的 step、每步约 10 万未缓存 input，
@@ -93,7 +120,7 @@ cd query && go test -count=1 ./... && go build -o query .
   - 输出包含 cache 样本数与比例；无 `cache_read` 列/全 NULL 时降级为 `-`。
   - 新增 Go 测试覆盖有值、全 NULL、分母为 0。
 
-### 4. 时间趋势：`--bucket day|hour`
+### 4. ✅ 时间趋势：`--bucket day|hour`（已完成）
 
 - 目标：`stats` / `steps` 直接按天或小时输出，不用手工换 `--since`。
 - 改动：`query/main.go` 增加 `--bucket day|hour`；`query/stats.go` 按
@@ -103,7 +130,7 @@ cd query && go test -count=1 ./... && go build -o query .
   - 桶内计数之和等于原窗口总数。
   - 新增 Go 测试覆盖跨天边界和空桶。
 
-### 5. 运维指标进 CLI
+### 5. ✅ 运维指标进 CLI（已完成）
 
 - 目标：`stats` 暴露长期运行成本，不用每次手查 sqlite。
 - 建议字段：
@@ -114,7 +141,7 @@ cd query && go test -count=1 ./... && go build -o query .
 - 改动：`query/stats.go` 增加统计函数；`query/main.go` 输出一行 `ops ...`。
 - 验收：只读；文件不存在时显示 `-`；有 Go 测试。
 
-### 6. title 独立质量指标
+### 6. ✅ title 独立质量指标（已完成）
 
 - 目标：title 失败不污染 primary 健康率。
 - 改动：`query/stats.go` 增加按 `kind='title'` 的
@@ -125,21 +152,21 @@ cd query && go test -count=1 ./... && go build -o query .
 
 ## P2：等 P1 稳定后做
 
-### 7. WAL checkpoint 策略
+### 7. ✅ WAL checkpoint 策略（已完成）
 
 - 观察 WAL 增长、checkpoint 耗时、`SQLITE_BUSY` 次数。
 - 在插件空闲时执行 `PRAGMA wal_checkpoint(TRUNCATE)` 或 `PASSIVE`；
   失败只打日志，不阻塞事件处理。
 - 验收：长时间运行后 WAL 不无限增长；lock 等待有日志可查。
 
-### 8. `event_shapes` 进一步脱敏
+### 8. ✅ `event_shapes` 进一步脱敏（已完成）
 
 - 现在样本仍保留 `sessionID`、`messageID`、`directory` 等可关联字段。
 - 目标：默认只记字段名、类型、长度；provider/model 用稳定脱敏值；
   增加结构版本号，便于比较事件形状变化。
 - 验收：样本里不再出现可关联 ID；形状变化仍能检测。
 
-### 9. `tools` 交互/等待工具单列
+### 9. ✅ `tools` 交互/等待工具单列（已完成）
 
 - `question`、权限等待等人类交互工具目前混在普通工具耗时里
   （历史 p90 约 313s）。
@@ -147,20 +174,20 @@ cd query && go test -count=1 ./... && go build -o query .
   `interactive=`；维护一份交互工具名单。
 - 验收：普通工具 p50/p90 不再被用户思考时间污染。
 
-### 10. `--machine` 过滤
+### 10. ✅ `--machine` 过滤（已完成）
 
 - 表里有 `machine`，CLI 没有过滤参数。给 `steps/tools/stats` 增加
   `--machine`，便于多机账本对比。
 - 验收：过滤后计数与直接 SQL 一致。
 
-### 11. EXPLAIN 回归测试
+### 11. ✅ EXPLAIN 回归测试（已完成）
 
 - 在 `query/window_test.go` 增加 `EXPLAIN QUERY PLAN` 断言：
   `steps` / `tool_calls` 的时间窗必须命中 `idx_steps_ts` / `idx_tool_calls_ts`，
   不允许退回全表扫描。
 - 验收：索引存在时断言通过；删索引的负向用例能报错。
 
-### 12. 长期运行资源基准
+### 12. ✅ 长期运行资源基准（已完成）
 
 - 观察内存状态、DB/WAL 大小、写入耗时、锁等待。
 - 增加大数据量（如 100 万 step）下的基准测试，明确采集实例、事件形状和

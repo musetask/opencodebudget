@@ -37,7 +37,8 @@ func TestMs(t *testing.T) {
 }
 
 func TestBuildStepsQuery(t *testing.T) {
-	q, args := buildStepsQuery("build", "ladder", "", "primary", "m", true, timeWindow{})
+	opts := stepQueryOptions{hasTokenQuality: true, hasCacheRead: true, dedupe: true}
+	q, args := buildStepsQuery("build", "ladder", "", "primary", "m", opts, timeWindow{})
 	for _, frag := range []string{
 		"status = 'completed'",
 		"quality IN ('exact', 'bounded')",
@@ -46,6 +47,9 @@ func TestBuildStepsQuery(t *testing.T) {
 		"provider = ?",
 		"context_chars >= 30000",
 		"latency_ok = 1 OR token_ok = 1",
+		"ROW_NUMBER() OVER",
+		"row_num = 1",
+		"CASE WHEN token_quality IN ('message', 'snapshot_delta') THEN cache_read END",
 	} {
 		if !strings.Contains(q, frag) {
 			t.Fatalf("查询缺少 %q：%s", frag, q)
@@ -64,8 +68,10 @@ func TestBuildStepsQuery(t *testing.T) {
 		t.Fatalf("args = %v, want 3", args)
 	}
 
-	q2, args2 := buildStepsQuery("", "", "", "", "xx", false, timeWindow{})
-	for _, frag := range []string{"AND agent", "AND provider", "AND model", "AND kind", "AND context_chars", "token_quality"} {
+	oldOpts := stepQueryOptions{hasTokenQuality: false, hasCacheRead: false, dedupe: false}
+	q2, args2 := buildStepsQuery("", "", "", "", "xx", oldOpts, timeWindow{})
+	for _, frag := range []string{"AND agent", "AND provider", "AND model", "AND kind",
+		"AND context_chars", "token_quality", "THEN cache_read END", "ROW_NUMBER()"} {
 		if strings.Contains(q2, frag) {
 			t.Fatalf("全空/旧库不应有 %q：%s", frag, q2)
 		}
@@ -123,7 +129,8 @@ func newTestDBWith(t *testing.T, withTokenQuality bool) *sql.DB {
 		status TEXT,
 		capture_version INTEGER NOT NULL DEFAULT 2,
 		quality TEXT NOT NULL DEFAULT 'bounded',
-		completion_source TEXT`
+		completion_source TEXT,
+		message_id TEXT`
 	if withTokenQuality {
 		schema += `,
 		token_quality TEXT NOT NULL DEFAULT 'legacy'`
@@ -137,12 +144,15 @@ func newTestDBWith(t *testing.T, withTokenQuality bool) *sql.DB {
 }
 
 type testStep struct {
-	session, agent, kind string
-	ts                   int64
-	total, in, out       *int64
-	status, quality      string
-	tokenQuality         string
-	captureVersion       int
+	session, agent, kind  string
+	messageID             string
+	machine               string
+	ts                    int64
+	total, in, out, cache *int64
+	status, quality       string
+	tokenQuality          string
+	source                string
+	captureVersion        int
 }
 
 func insertStep(t *testing.T, db *sql.DB, r testStep) {
@@ -168,13 +178,16 @@ func insertStep(t *testing.T, db *sql.DB, r testStep) {
 	if r.captureVersion == 0 {
 		r.captureVersion = 3
 	}
+	if r.machine == "" {
+		r.machine = "x"
+	}
 	_, err := db.Exec(`INSERT INTO steps
 		(ts, session_id, agent, provider, model, kind, ttft_ms, total_ms,
-		 input_tokens, output_tokens, context_chars, max_tokens, machine, status,
-		 capture_version, quality, token_quality)
-		VALUES (?, ?, ?, 'p', 'm', ?, 100, ?, ?, ?, 1000, 1000, 'x', ?, ?, ?, ?)`,
-		r.ts, r.session, r.agent, r.kind, r.total, r.in, r.out,
-		r.status, r.captureVersion, r.quality, r.tokenQuality)
+		 input_tokens, output_tokens, cache_read, context_chars, max_tokens, machine, status,
+		 capture_version, quality, token_quality, message_id, completion_source)
+		VALUES (?, ?, ?, 'p', 'm', ?, 100, ?, ?, ?, ?, 1000, 1000, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''))`,
+		r.ts, r.session, r.agent, r.kind, r.total, r.in, r.out, r.cache, r.machine,
+		r.status, r.captureVersion, r.quality, r.tokenQuality, r.messageID, r.source)
 	if err != nil {
 		t.Fatalf("insert: %v", err)
 	}
