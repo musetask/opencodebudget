@@ -143,6 +143,29 @@ cd query
 请求关联，`first-token` 记录首 token，`ended` 结算精确模型耗时并写入最终 token。
 第二版开始前不回写历史 `legacy` 数据，避免把旧的错位样本伪装成精确数据。
 
+### 下一阶段：被动 step 预测
+
+采集健康度已经达到可以开始预测实验的条件。第一版采用 **step 预测为主、session
+只做累计汇总**：每个 step 开始时根据同机器、模型、请求类型和 context bucket 的
+历史 p50/p90 记录预测；step 结束后关联 `model_ms`、`step_interval_ms` 和可信单步
+token 的实际值。预测结果只用于观察和对比，暂不打断请求，也不改变模型策略。
+
+详细口径、数据表、冷启动回退、误差指标和下一轮观察目标见
+[`PREDICTION_DESIGN.md`](PREDICTION_DESIGN.md)。下一轮重点是比较预测与实际的误差、
+p90 覆盖率、缺失覆盖率，以及评估是否需要改进分组和预测方法。
+
+预测观察命令：
+
+```sh
+cd query
+./query predictions --since 3d
+```
+
+输出按 `kind` 和实际采用的历史分组汇总，包含 unavailable/low-confidence 数量、
+model 与 step interval 的 p50 绝对误差、p90 覆盖率，以及可信 input/output token
+的 p50 绝对误差。没有预测表时会明确输出 `predictions absent`，不会把旧 step
+误认为已经有预测。
+
 ### 采集实例与 token 质量改进
 
 新记录使用 `capture_version=3`。完整收到 `session.step.*` 的记录升级为

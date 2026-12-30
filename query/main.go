@@ -237,7 +237,9 @@ func usage() {
   budget tools [--tool read] [--group exec|wait|all] [--machine ID]
                [--since 3d|RFC3339] [--until RFC3339] [--db PATH]
   budget stats [--tokens-only] [--sources] [--title] [--group-by kind|collector] [--bucket day|hour]
-               [--machine ID] [--since 3d|RFC3339] [--until RFC3339] [--db PATH]
+                [--machine ID] [--since 3d|RFC3339] [--until RFC3339] [--db PATH]
+  budget predictions [--kind primary] [--source SOURCE] [--machine ID]
+                [--since 3d|RFC3339] [--until RFC3339] [--db PATH]
   budget prune [--older-than 30d|RFC3339] [--dry-run] [--yes] [--db PATH]
 
 prune 是唯一写库的命令：按保留期删除 steps/tool_calls/usage_snapshots/
@@ -290,6 +292,8 @@ func main() {
 		runTools(os.Args[2:])
 	case "stats":
 		runStats(os.Args[2:])
+	case "predictions":
+		runPredictions(os.Args[2:])
 	case "prune":
 		runPrune(os.Args[2:])
 	case "-h", "--help", "help":
@@ -481,6 +485,43 @@ func runTools(args []string) {
 		ds := results.groups[name]
 		fmt.Printf("tools tool=%s interactive=%d n=%d duration_ms p50=%s p90=%s\n",
 			name, boolInt(isWaitTool(name)), len(ds), ms(Percentile(ds, 0.5)), ms(Percentile(ds, 0.9)))
+	}
+}
+
+func runPredictions(args []string) {
+	fs := flag.NewFlagSet("predictions", flag.ExitOnError)
+	kind := fs.String("kind", "", "请求种类，空=不限")
+	source := fs.String("source", "", "预测分组来源，空=不限")
+	machine := fs.String("machine", "", "机器指纹，空=不限")
+	dbPath := fs.String("db", "", "库路径，默认走全局账本")
+	sinceText := fs.String("since", "", "起始时间：3d 或 RFC3339")
+	untilText := fs.String("until", "", "结束时间：RFC3339，默认现在")
+	_ = fs.Parse(args)
+	w, err := parseWindow(*sinceText, *untilText, time.Now())
+	if err != nil {
+		fatal(err)
+	}
+	db, err := openReadOnly(resolveDBPath(*dbPath))
+	if err != nil {
+		fatal(err)
+	}
+	defer db.Close()
+	samples, exists, err := loadPredictionSamples(db, w, statFilter{machine: *machine}, *kind, *source)
+	if err != nil {
+		fatal(err)
+	}
+	printWindow(w)
+	if !exists {
+		fmt.Println("predictions absent（step_predictions 尚不存在）")
+		return
+	}
+	if len(samples) == 0 {
+		fmt.Println("predictions n=0（无匹配样本）")
+		return
+	}
+	for _, a := range aggregatePredictions(samples) {
+		fmt.Printf("predictions group=%s n=%d unavailable=%d low_confidence=%d model_ms_n=%d model_abs_error_p50=%s model_p90_coverage=%s step_interval_n=%d step_interval_abs_error_p50=%s step_interval_p90_coverage=%s input_token_n=%d input_abs_error_p50=%s output_token_n=%d output_abs_error_p50=%s\n",
+			a.key, a.total, a.unavailable, a.lowConfidence, len(a.model), num(Percentile(a.modelAbs, .5)), pct(a.modelWithinP90, len(a.model)), len(a.interval), num(Percentile(a.intervalAbs, .5)), pct(a.intervalWithinP90, len(a.interval)), len(a.input), num(Percentile(a.inputAbs, .5)), len(a.output), num(Percentile(a.outputAbs, .5)))
 	}
 }
 

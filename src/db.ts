@@ -63,6 +63,51 @@ export interface ToolRow {
   collector_run_id?: string | null;
 }
 
+export interface StepPrediction {
+  id?: number;
+  predicted_at: number;
+  session_id: string;
+  step_id?: number | null;
+  message_id?: string | null;
+  machine: string;
+  agent: string;
+  provider: string;
+  model: string;
+  kind: string;
+  context_bucket?: string | null;
+  history_n: number;
+  prediction_source: string;
+  confidence: "normal" | "low_confidence" | "unavailable";
+  task_class?: string | null;
+  task_score?: number | null;
+  model_ms_p50?: number | null;
+  model_ms_p90?: number | null;
+  step_interval_ms_p50?: number | null;
+  step_interval_ms_p90?: number | null;
+  input_tokens_p50?: number | null;
+  input_tokens_p90?: number | null;
+  output_tokens_p50?: number | null;
+  output_tokens_p90?: number | null;
+  cache_read_p50?: number | null;
+  cache_read_p90?: number | null;
+}
+
+export interface StepForecast {
+  history_n: number;
+  prediction_source: string;
+  confidence: "normal" | "low_confidence" | "unavailable";
+  model_ms_p50: number | null;
+  model_ms_p90: number | null;
+  step_interval_ms_p50: number | null;
+  step_interval_ms_p90: number | null;
+  input_tokens_p50: number | null;
+  input_tokens_p90: number | null;
+  output_tokens_p50: number | null;
+  output_tokens_p90: number | null;
+  cache_read_p50: number | null;
+  cache_read_p90: number | null;
+}
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS steps (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -135,6 +180,45 @@ CREATE TABLE IF NOT EXISTS event_shapes (
   last_seen_at INTEGER NOT NULL,
   sample TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS step_predictions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  predicted_at INTEGER NOT NULL,
+  session_id TEXT NOT NULL,
+  step_id INTEGER,
+  message_id TEXT,
+  machine TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  context_bucket TEXT,
+  history_n INTEGER NOT NULL,
+  prediction_source TEXT NOT NULL,
+  confidence TEXT NOT NULL,
+  model_ms_p50 INTEGER,
+  model_ms_p90 INTEGER,
+  step_interval_ms_p50 INTEGER,
+  step_interval_ms_p90 INTEGER,
+  input_tokens_p50 INTEGER,
+  input_tokens_p90 INTEGER,
+  output_tokens_p50 INTEGER,
+  output_tokens_p90 INTEGER,
+  cache_read_p50 INTEGER,
+  cache_read_p90 INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_step_predictions_step ON step_predictions(step_id);
+CREATE INDEX IF NOT EXISTS idx_step_predictions_ts ON step_predictions(predicted_at);
+CREATE TABLE IF NOT EXISTS task_features (
+  step_id INTEGER PRIMARY KEY,
+  extracted_at INTEGER NOT NULL,
+  task_class TEXT NOT NULL,
+  task_score INTEGER NOT NULL,
+  context_chars INTEGER,
+  prior_steps INTEGER NOT NULL,
+  prior_tool_calls INTEGER NOT NULL,
+  prior_tool_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_features_class ON task_features(task_class);
 `;
 
 /** 全局库路径：env > option > XDG_DATA_HOME > ~/.local/share。 */
@@ -221,6 +305,10 @@ export type BudgetDb = {
     cache_write: number | null;
     message_id: string;
   }): boolean;
+  predictStep(input: Omit<StepPrediction, "id" | "predicted_at" | "step_id"> & { predicted_at: number; step_id?: number | null }): number;
+  linkPrediction(id: number, stepID: number, messageID?: string | null): void;
+  forecastStep(input: { machine: string; agent: string; provider: string; model: string; kind: string; contextChars: number | null }): StepForecast;
+  recordTaskFeatures(stepID: number, sessionID: string, contextChars: number | null, agent: string, now: number): { task_class: string; task_score: number };
   close(): void;
 };
 
@@ -249,6 +337,7 @@ export function openDb(dbPath: string): BudgetDb {
     usage_snapshots: { event_id: "TEXT", collector_run_id: "TEXT" },
     tool_calls: { completion_source: "TEXT", collector_run_id: "TEXT" },
     collector_runs: { stop_reason: "TEXT" },
+    step_predictions: { task_class: "TEXT", task_score: "INTEGER" },
   })) {
     const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(r => r.name));
     for (const [column, definition] of Object.entries(columns)) {
@@ -585,7 +674,7 @@ export function openDb(dbPath: string): BudgetDb {
         checkpointed: Number(row?.checkpointed ?? 0),
       };
     },
-    updateStepExact(id, patch) {
+  updateStepExact(id, patch) {
       const result = db.prepare(`UPDATE steps SET model_ms=@model_ms,
         step_interval_ms=COALESCE(@step_interval_ms, step_interval_ms),
         ttft_ms=COALESCE(@ttft_ms, ttft_ms), total_ms=@model_ms,
@@ -600,6 +689,88 @@ export function openDb(dbPath: string): BudgetDb {
             -- 事件仍然可以补全它，其他完成信号不行。
             OR (status='incomplete' AND completion_source='collector_stopped'))`).run({ ...patch, id });
       return result.changes > 0;
+    },
+    predictStep(row) {
+      const result = db.prepare(`INSERT INTO step_predictions
+        (predicted_at,session_id,step_id,message_id,machine,agent,provider,model,kind,context_bucket,
+         history_n,prediction_source,confidence,task_class,task_score,model_ms_p50,model_ms_p90,step_interval_ms_p50,
+         step_interval_ms_p90,input_tokens_p50,input_tokens_p90,output_tokens_p50,output_tokens_p90,
+         cache_read_p50,cache_read_p90)
+        VALUES (@predicted_at,@session_id,@step_id,@message_id,@machine,@agent,@provider,@model,@kind,@context_bucket,
+         @history_n,@prediction_source,@confidence,@task_class,@task_score,@model_ms_p50,@model_ms_p90,@step_interval_ms_p50,
+         @step_interval_ms_p90,@input_tokens_p50,@input_tokens_p90,@output_tokens_p50,@output_tokens_p90,
+         @cache_read_p50,@cache_read_p90)`).run({
+        predicted_at: row.predicted_at, session_id: row.session_id, step_id: row.step_id ?? null,
+        message_id: row.message_id ?? null, machine: row.machine, agent: row.agent,
+        provider: row.provider, model: row.model, kind: row.kind, context_bucket: row.context_bucket ?? null,
+        history_n: row.history_n, prediction_source: row.prediction_source, confidence: row.confidence,
+        task_class: row.task_class ?? null, task_score: row.task_score ?? null,
+        model_ms_p50: row.model_ms_p50 ?? null, model_ms_p90: row.model_ms_p90 ?? null,
+        step_interval_ms_p50: row.step_interval_ms_p50 ?? null, step_interval_ms_p90: row.step_interval_ms_p90 ?? null,
+        input_tokens_p50: row.input_tokens_p50 ?? null, input_tokens_p90: row.input_tokens_p90 ?? null,
+        output_tokens_p50: row.output_tokens_p50 ?? null, output_tokens_p90: row.output_tokens_p90 ?? null,
+        cache_read_p50: row.cache_read_p50 ?? null, cache_read_p90: row.cache_read_p90 ?? null,
+      });
+      return Number(result.lastInsertRowid);
+    },
+    linkPrediction(id, stepID, messageID = null) {
+      db.prepare("UPDATE step_predictions SET step_id=?, message_id=COALESCE(?,message_id) WHERE id=?")
+        .run(stepID, messageID, id);
+    },
+    forecastStep(input) {
+      const bucket = input.contextChars == null ? null : input.contextChars < 30000 ? "s" : input.contextChars <= 120000 ? "m" : "l";
+      const tiers: Array<{ source: string; where: string; args: unknown[] }> = [
+        { source: "machine_agent_model_kind_context", where: "machine=? AND agent=? AND model=? AND kind=? AND context_chars " + (bucket === "s" ? "< 30000" : bucket === "m" ? "BETWEEN 30000 AND 120000" : bucket === "l" ? "> 120000" : "IS NULL"), args: [input.machine, input.agent, input.model, input.kind] },
+        { source: "machine_agent_model_kind", where: "machine=? AND agent=? AND model=? AND kind=?", args: [input.machine, input.agent, input.model, input.kind] },
+        { source: "machine_agent_model", where: "machine=? AND agent=? AND model=?", args: [input.machine, input.agent, input.model] },
+        { source: "machine_model_kind_context", where: "machine=? AND model=? AND kind=? AND context_chars " + (bucket === "s" ? "< 30000" : bucket === "m" ? "BETWEEN 30000 AND 120000" : bucket === "l" ? "> 120000" : "IS NULL"), args: [input.machine, input.model, input.kind] },
+        { source: "machine_model_kind", where: "machine=? AND model=? AND kind=?", args: [input.machine, input.model, input.kind] },
+        { source: "machine_model", where: "machine=? AND model=?", args: [input.machine, input.model] },
+      ];
+      const percentile = (values: number[], q: number) => {
+        values.sort((a, b) => a - b);
+        if (!values.length) return null;
+        return values[Math.min(values.length - 1, Math.max(0, Math.ceil(q * values.length) - 1))];
+      };
+      for (const tier of tiers) {
+        const rows = db.prepare(`SELECT model_ms, step_interval_ms, input_tokens, output_tokens, cache_read
+          FROM steps WHERE capture_version>=3 AND status='completed' AND quality IN ('exact','bounded')
+          AND ${tier.where} ORDER BY ts DESC LIMIT 1000`).all(...tier.args as SQLInputValue[]) as Array<Record<string, unknown>>;
+        if (rows.length < 3) continue;
+        const nums = (field: string, valid: (r: Record<string, unknown>) => boolean = () => true) =>
+          rows.filter(valid).map(r => Number(r[field])).filter(Number.isFinite);
+        const model = nums("model_ms", r => r.model_ms != null);
+        const interval = nums("step_interval_ms", r => r.step_interval_ms != null);
+        const trusted = (r: Record<string, unknown>) => r.input_tokens != null && r.output_tokens != null;
+        const ins = nums("input_tokens", trusted), outs = nums("output_tokens", trusted);
+        const caches = nums("cache_read", r => trusted(r) && r.cache_read != null);
+        const p = (a: number[], q: number) => percentile(a, q);
+        return {
+          history_n: rows.length, prediction_source: tier.source,
+          confidence: rows.length >= 10 ? "normal" : "low_confidence",
+          model_ms_p50: p(model, .5), model_ms_p90: p(model, .9),
+          step_interval_ms_p50: p(interval, .5), step_interval_ms_p90: p(interval, .9),
+          input_tokens_p50: p(ins, .5), input_tokens_p90: p(ins, .9),
+          output_tokens_p50: p(outs, .5), output_tokens_p90: p(outs, .9),
+          cache_read_p50: p(caches, .5), cache_read_p90: p(caches, .9),
+        };
+      }
+      return { history_n: 0, prediction_source: "unavailable", confidence: "unavailable",
+        model_ms_p50: null, model_ms_p90: null, step_interval_ms_p50: null, step_interval_ms_p90: null,
+        input_tokens_p50: null, input_tokens_p90: null, output_tokens_p50: null, output_tokens_p90: null,
+        cache_read_p50: null, cache_read_p90: null };
+    },
+    recordTaskFeatures(stepID, sessionID, contextChars, agent, now) {
+      const priorSteps = Number(db.prepare("SELECT COUNT(*) n FROM steps WHERE session_id=? AND id<?").get(sessionID, stepID)?.n ?? 0);
+      const priorTools = Number(db.prepare("SELECT COUNT(*) n FROM tool_calls WHERE session_id=? AND ts<=?").get(sessionID, now)?.n ?? 0);
+      const priorToolMs = Number(db.prepare("SELECT COALESCE(SUM(duration_ms),0) n FROM tool_calls WHERE session_id=? AND ts<=? AND duration_ms IS NOT NULL").get(sessionID, now)?.n ?? 0);
+      const contextScore = contextChars == null ? 0 : contextChars <= 30000 ? 0 : contextChars <= 120000 ? 1 : 2;
+      const score = contextScore + Math.min(2, Math.floor(priorSteps / 5)) + (priorTools >= 3 ? 1 : 0) + (priorToolMs >= 30000 ? 1 : 0);
+      const taskClass = score <= 1 ? "simple" : score <= 3 ? "moderate" : "complex";
+      db.prepare(`INSERT OR REPLACE INTO task_features
+        (step_id,extracted_at,task_class,task_score,context_chars,prior_steps,prior_tool_calls,prior_tool_ms)
+        VALUES (?,?,?,?,?,?,?,?)`).run(stepID, now, taskClass, score, contextChars, priorSteps, priorTools, priorToolMs);
+      return { task_class: taskClass, task_score: score };
     },
     close(): void {
       // 正常卸载时尽量把 WAL 收回主库，避免每次重启都留下增长的 -wal。

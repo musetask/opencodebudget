@@ -152,6 +152,31 @@ cd query && go test -count=1 ./... && go build -o query .
 
 ## P2：等 P1 稳定后做
 
+## P3：被动 step 预测与实际对比
+
+设计文档：`PREDICTION_DESIGN.md`。
+
+第一版采用“step 预测为主、session 只做累计汇总”的方案：每个 step 开始时根据同机/同模型/kind/context 的历史 p50/p90 生成预测，结束后关联现有 `steps` 中的实际耗时和可信 token。第一版不打断、不改变策略、不做 session 最终总时长预测。
+
+实施顺序：
+
+1. 新增 `step_predictions` append-only 表及迁移测试；
+2. 在 step 建立时写入预测快照，记录实际采用的历史分组、样本数和置信度；
+3. 在 step 完成或热重载补全时关联实际值；
+4. 增加只读查询，输出预测、实际、覆盖率、p50/p90 命中率和误差；
+5. 运行一轮后对比 model_ms、step_interval_ms 和可信 token，评估分组、阈值与分位数方法。
+
+当前查询命令：`cd query && ./query predictions --since 3d`。
+
+下次观察重点：
+
+- 预测记录和实际 step 的关联完整性；
+- normal / low-confidence / unavailable 的比例；
+- p50 绝对/相对误差，实际落在 p90 内的比例；
+- build 与 explore、不同 model/context bucket 的系统性偏差；
+- 长尾是否持续被 p90 低估；
+- 是否需要改进预测分组，暂不启用打断或自动重估。
+
 ### 7. ✅ WAL checkpoint 策略（已完成）
 
 - 观察 WAL 增长、checkpoint 耗时、`SQLITE_BUSY` 次数。

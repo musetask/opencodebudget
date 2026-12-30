@@ -1,6 +1,6 @@
 import { Plugin } from "@opencode/plugin";
 import { createHash, randomUUID } from "node:crypto";
-import { openDb, resolveDbPath, type BudgetDb } from "./db.ts";
+import { openDb, resolveDbPath, type BudgetDb, type StepForecast } from "./db.ts";
 import { getMachineFingerprint } from "./fingerprint.ts";
 import { estimateContextChars, safeChars } from "./recorder.ts";
 
@@ -18,6 +18,9 @@ interface PendingRequest {
   messageID: string | null;
   /** 已知的 step 起点（started 早于 http.response 时随行落库）。 */
   modelStart: number | null;
+  forecast?: StepForecast;
+  taskClass?: string;
+  taskScore?: number;
   /** title 响应流无法观察时的具体失败原因。 */
   titleFailure?: "title_no_body" | "title_clone_failed" | "title_read_failed";
   cancelTitleBody?: () => void;
@@ -510,7 +513,7 @@ export default Plugin.define({
         } else if (prev) finalize(prev, t, "context_boundary");
         touch(event.sessionID);
         touchTitle(event.sessionID, kind);
-        pending.set(k, {
+        const next: PendingRequest = {
           sessionID: event.sessionID,
           // 每次 context hook 都是一次新请求：t0 重置为本次，total 才是一步的耗时。
           t0: t,
@@ -527,7 +530,13 @@ export default Plugin.define({
           rowId: null,
           messageID: null,
           modelStart: null,
+          forecast: undefined,
+        };
+        next.forecast = db?.forecastStep({
+          machine, agent: next.agent, provider: next.provider, model: next.model,
+          kind, contextChars: next.contextChars,
         });
+        pending.set(k, next);
       });
     };
 
@@ -599,8 +608,21 @@ export default Plugin.define({
            token_quality: "missing",
            message_id: p.messageID,
            model_start_at: p.modelStart,
-        });
+         });
         p.rowId = id;
+        const task = db.recordTaskFeatures(id, p.sessionID, p.contextChars, p.agent, p.t0);
+        const forecast = p.forecast ?? db.forecastStep({
+          machine, agent: p.agent, provider: p.provider, model: p.model,
+          kind, contextChars: p.contextChars,
+        });
+        db.predictStep({
+          predicted_at: p.t0, session_id: p.sessionID, step_id: id,
+          message_id: p.messageID, machine, agent: p.agent, provider: p.provider,
+          model: p.model, kind,
+          context_bucket: p.contextChars == null ? null : p.contextChars < 30000 ? "s" : p.contextChars <= 120000 ? "m" : "l",
+          ...forecast,
+          task_class: task.task_class, task_score: task.task_score,
+        });
         if (kind === "title") watchTitleBody((event as { response?: unknown }).response, p);
       });
     });
